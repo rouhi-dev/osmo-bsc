@@ -906,8 +906,8 @@ static int reencode(const struct aworker_ipc_msg *m, struct msgb **out)
 		rc = aworker_ipc_enc_detach(ctx, out, u->detach.session_id);
 		break;
 	case AWORKER_IPC_MT_STATE:
-		rc = aworker_ipc_enc_state(ctx, out, u->state.session_id, u->state.state, u->state.cause,
-					   u->state.users_unbound);
+		rc = aworker_ipc_enc_state_report(ctx, out, u->state.session_id, u->state.state, u->state.cause,
+						  &u->state.report);
 		break;
 	case AWORKER_IPC_MT_SESSION_OPEN:
 		rc = aworker_ipc_enc_session_open(ctx, out, u->session_open.version, u->session_open.doc_len);
@@ -2584,6 +2584,23 @@ static void test_s1_s7_session(void)
 	      && m.u.op_request.arg == 15);
 	CHECK(dec_as(&m, &all[9], AWORKER_IPC_ROLE_CLIENT) == 0 && m.u.op_result.rc == -16 && m.text.len == 16);
 	printf("  S1 every field as encoded; TEXT carries '\\n'\n");
+	{
+		/* S2-6: STATE with a detach report, every counter distinct */
+		struct aworker_ipc_detach_report rep = {
+			.users_unbound = 1, .confirmed = 2, .unconfirmed = 3, .not_issued = 4, .pending_conn_conf = 5,
+			.refused_incoming = 6, .not_issued_transport_down = 7, .refused_new = 8, .dropped_connectionless = 9,
+			.window_ms = 600000,
+		};
+		CHECK(aworker_ipc_enc_state_report(ctx, &msg, 9, AWORKER_IPC_ATT_DETACHED, AWORKER_IPC_SC_DETACH_REQ,
+						   &rep) == 0);
+		rec_from(&r, msg);
+		CHECK(dec_as(&m, &r, AWORKER_IPC_ROLE_MAIN) == 0 && !memcmp(&m.u.state.report, &rep, sizeof(rep))
+		      && m.u.state.users_unbound == 1);
+		CHECK(aworker_ipc_enc_state_report(ctx, &msg, 9, AWORKER_IPC_ATT_DETACHED, AWORKER_IPC_SC_DETACH_REQ,
+						   NULL) == -EINVAL);
+		printf("  S1 STATE carries the detach report (users unbound, confirmed, unconfirmed, not issued, pending"
+		       " CC, refused incoming, transport down, refused new, dropped connectionless, window)\n");
+	}
 
 	/* S2: encoder refusals */
 	memset(longtext, 'x', sizeof(longtext) - 1);

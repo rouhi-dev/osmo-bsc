@@ -755,9 +755,18 @@ static int put_text(struct msgb *msg, const char *text)
 int aworker_ipc_enc_state(void *ctx, struct msgb **out, uint32_t session_id, uint8_t state, uint8_t cause,
 			  uint16_t users_unbound)
 {
+	struct aworker_ipc_detach_report r = { .users_unbound = users_unbound };
+	return aworker_ipc_enc_state_report(ctx, out, session_id, state, cause, &r);
+}
+
+int aworker_ipc_enc_state_report(void *ctx, struct msgb **out, uint32_t session_id, uint8_t state, uint8_t cause,
+				 const struct aworker_ipc_detach_report *r)
+{
 	struct msgb *msg;
 
 	*out = NULL;
+	if (!r)
+		return -EINVAL;
 	if (!session_id || (state != AWORKER_IPC_ATT_ATTACHED && state != AWORKER_IPC_ATT_DETACHED)
 	    || cause < AWORKER_IPC_SC_ATTACH_OK || cause > AWORKER_IPC_SC_DATA_ERROR)
 		return -EINVAL;
@@ -767,8 +776,17 @@ int aworker_ipc_enc_state(void *ctx, struct msgb **out, uint32_t session_id, uin
 	put_u8(msg, state);
 	put_u8(msg, cause);
 	put_u16(msg, 0);
-	put_u16(msg, users_unbound);
+	put_u16(msg, r->users_unbound);
 	put_u16(msg, 0);
+	put_u16(msg, r->confirmed);
+	put_u16(msg, r->unconfirmed);
+	put_u16(msg, r->not_issued);
+	put_u16(msg, r->pending_conn_conf);
+	put_u16(msg, r->refused_incoming);
+	put_u16(msg, r->not_issued_transport_down);
+	put_u16(msg, r->refused_new);
+	put_u16(msg, r->dropped_connectionless);
+	put_u32(msg, r->window_ms);
 	return frame_end(msg, out);
 }
 
@@ -1572,8 +1590,18 @@ static void dec_body(struct rd *r, struct aworker_ipc_msg *m)
 		if (get_u16(r) != 0)
 			rd_fail(r, AWORKER_IPC_ERR_BAD_RESERVED);
 		m->u.state.users_unbound = get_u16(r);
+		m->u.state.report.users_unbound = m->u.state.users_unbound;
 		if (get_u16(r) != 0)
 			rd_fail(r, AWORKER_IPC_ERR_BAD_RESERVED);
+		m->u.state.report.confirmed = get_u16(r);
+		m->u.state.report.unconfirmed = get_u16(r);
+		m->u.state.report.not_issued = get_u16(r);
+		m->u.state.report.pending_conn_conf = get_u16(r);
+		m->u.state.report.refused_incoming = get_u16(r);
+		m->u.state.report.not_issued_transport_down = get_u16(r);
+		m->u.state.report.refused_new = get_u16(r);
+		m->u.state.report.dropped_connectionless = get_u16(r);
+		m->u.state.report.window_ms = get_u32(r);
 		if (!r->err && (!m->u.state.session_id
 				|| (m->u.state.state != AWORKER_IPC_ATT_ATTACHED
 				    && m->u.state.state != AWORKER_IPC_ATT_DETACHED)

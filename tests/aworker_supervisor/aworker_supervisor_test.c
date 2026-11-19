@@ -307,6 +307,15 @@ int main(int argc, char **argv)
 	c_case("an invalid command in a log target", t, 1, "cannot be parsed");
 	talloc_free(t);
 
+	/* S2-6, D-S9: with a session socket the detach release window must be configured (it has no default yet) */
+	t = variant(" worker 1 cs7-instance 1\n", " worker 1 cs7-instance 1\n supervisor-socket /run/x/s.sock\n");
+	c_case("supervisor-socket without detach-release-timeout-ms", t, 1, "has no default yet (D-S9)");
+	talloc_free(t);
+	t = variant(" worker 1 cs7-instance 1\n", " worker 1 cs7-instance 1\n supervisor-socket /run/x/s.sock\n"
+		    " detach-release-timeout-ms 500\n");
+	c_case("supervisor-socket with detach-release-timeout-ms", t, 0, NULL);
+	talloc_free(t);
+
 	if (!failures) {
 		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
 		if (system(cmd)) {}

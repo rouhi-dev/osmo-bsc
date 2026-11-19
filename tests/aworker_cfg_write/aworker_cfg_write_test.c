@@ -427,6 +427,36 @@ static void case_socket_only(void)
 	pool_section("elsewhere.cfg", "only supervisor-socket set");
 }
 
+/* S2-6: the release window is written when set, and gone again after 'no detach-release-timeout-ms'. */
+static void case_release_window(void)
+{
+	unlink(path_of("main.cfg.sav"));
+	unlink(path_of("elsewhere.cfg"));
+	unlink(path_of("ctrl-elsewhere.cfg"));
+	expect_written(put("main.cfg",
+			   "log stderr\n"
+			   " logging level set-all notice\n"
+			   "a-worker-pool\n"
+			   " detach-release-timeout-ms 250\n"
+			   " session-echo-misses 4\n"
+			   " detach-release-timeout-ms 5\n"
+			   " no detach-release-timeout-ms\n"), "the release window set, then removed");
+	pool_section("elsewhere.cfg", "detach-release-timeout-ms removed again");
+}
+
+static void case_release_window_0(void)
+{
+	unlink(path_of("main.cfg.sav"));
+	unlink(path_of("elsewhere.cfg"));
+	unlink(path_of("ctrl-elsewhere.cfg"));
+	expect_written(put("main.cfg",
+			   "log stderr\n"
+			   " logging level set-all notice\n"
+			   "a-worker-pool\n"
+			   " detach-release-timeout-ms 0\n"), "the release window 0");
+	pool_section("elsewhere.cfg", "detach-release-timeout-ms 0 (configured)");
+}
+
 int main(int argc, char **argv)
 {
 	char cmd[300];
@@ -454,6 +484,8 @@ int main(int argc, char **argv)
 	in_child("file form: writes as before", case_file_form);
 	in_child("file form with the S2-5 keys set: they are written back", case_session_keys);
 	in_child("only supervisor-socket: the section is written", case_socket_only);
+	in_child("detach-release-timeout-ms: not written after 'no'", case_release_window);
+	in_child("detach-release-timeout-ms 0: written (configured)", case_release_window_0);
 
 	if (!failures) {
 		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);

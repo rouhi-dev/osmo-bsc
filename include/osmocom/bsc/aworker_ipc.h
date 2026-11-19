@@ -66,8 +66,11 @@
  *                     end of a data link), passed with SCM_RIGHTS (see aworker_ipc_link.h)
  *   DETACH         M  session_id u32 (!= 0); since 2.0
  *   STATE          W  session_id u32 (!= 0) | state u8 (enum aworker_ipc_attach_state: ATTACHED or DETACHED) |
- *                     cause u8 (enum aworker_ipc_state_cause) | reserved u16 = 0 | users_unbound u16 | reserved u16 = 0;
- *                     since 2.0 (S2-5): the worker's answer to ATTACH and DETACH, and its report of a data link lost
+ *                     cause u8 (enum aworker_ipc_state_cause) | reserved u16 = 0 | users_unbound u16 | reserved u16 = 0 |
+ *                     confirmed u16 | unconfirmed u16 | not_issued u16 | pending_conn_conf u16 | refused_incoming u16 |
+ *                     not_issued_transport_down u16 | refused_new u16 | dropped_connectionless u16 | window_ms u32;
+ *                     the worker's answer to ATTACH and DETACH, and its report of a data link lost; the counters are
+ *                     those of the detach (struct aworker_ipc_detach_report, S2-6), 0 otherwise
  *   CS7_INFO       W  count u8 (1..8) | count * { cs7_id u32 | primary_pc u32 (<= 0xffffff) |
  *                     asp_proto u8 (1..3, enum osmo_ss7_asp_protocol) | num_as u8 (>= 1, Application Servers on
  *                     that instance) | reserved u8[2] = 0 }
@@ -317,6 +320,20 @@ enum aworker_ipc_err {
 const char *aworker_ipc_err_name(int err);
 const char *aworker_ipc_msg_type_name(uint8_t msg_type);
 
+/*! What a detach did with the SCCP connections of its session (SUP 10.2, S2-6; carried in STATE). */
+struct aworker_ipc_detach_report {
+	uint16_t users_unbound;
+	uint16_t confirmed;		/*!< released and gone within the window */
+	uint16_t unconfirmed;		/*!< release requested, still there at the unbind */
+	uint16_t not_issued;		/*!< osmo_sccp_tx_disconn() failed */
+	uint16_t pending_conn_conf;	/*!< outgoing CR not confirmed yet: no RLSD can be sent (WAIT_CONN_CONF) */
+	uint16_t refused_incoming;	/*!< incoming CR not answered yet: refused (CREF) */
+	uint16_t not_issued_transport_down;	/*!< the cs7 instance's AS was not active: nothing sent */
+	uint16_t refused_new;		/*!< new incoming CRs during the window, refused (CREF) */
+	uint16_t dropped_connectionless;	/*!< connectionless indications during the window, dropped */
+	uint32_t window_ms;		/*!< the window that was applied */
+};
+
 /*! A view of a DATA blob inside a received record; only valid while that record is. */
 struct aworker_ipc_data {
 	const uint8_t *buf;
@@ -393,7 +410,8 @@ struct aworker_ipc_msg {
 			uint32_t session_id;
 			uint8_t state;		/*!< enum aworker_ipc_attach_state */
 			uint8_t cause;		/*!< enum aworker_ipc_state_cause */
-			uint16_t users_unbound;
+			uint16_t users_unbound;	/*!< = report.users_unbound */
+			struct aworker_ipc_detach_report report;
 		} state;
 		struct {
 			uint8_t version;
@@ -500,6 +518,9 @@ int aworker_ipc_enc_detach(void *ctx, struct msgb **out, uint32_t session_id);
 int aworker_ipc_enc_cs7_info(void *ctx, struct msgb **out, const struct aworker_ipc_cs7_info *info);
 int aworker_ipc_enc_state(void *ctx, struct msgb **out, uint32_t session_id, uint8_t state, uint8_t cause,
 			  uint16_t users_unbound);
+/*! STATE with a detach report (report->users_unbound is the one sent). */
+int aworker_ipc_enc_state_report(void *ctx, struct msgb **out, uint32_t session_id, uint8_t state, uint8_t cause,
+				 const struct aworker_ipc_detach_report *report);
 /*! SESSION_OPEN: the record only; the document's descriptor is passed with aworker_ipc_link_send_fd(). */
 int aworker_ipc_enc_session_open(void *ctx, struct msgb **out, uint8_t version, uint32_t doc_len);
 int aworker_ipc_enc_session_accept(void *ctx, struct msgb **out, uint32_t session_id, uint64_t boot_nonce,

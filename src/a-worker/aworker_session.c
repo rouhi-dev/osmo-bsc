@@ -361,6 +361,14 @@ static void session_rx_state(struct aworker *w, const struct aworker_ipc_msg *m)
 	LOGS(LOGL_INFO, "worker %u: STATE session %u %s (%s), %u user(s) unbound\n", w->idx, m->u.state.session_id,
 	     aworker_ipc_attach_state_name(m->u.state.state), aworker_ipc_state_cause_name(cause),
 	     m->u.state.users_unbound);
+	if (m->u.state.state == AWORKER_IPC_ATT_DETACHED && cause != AWORKER_IPC_SC_ATTACH_REFUSED) {
+		const struct aworker_ipc_detach_report *r = &m->u.state.report;
+		LOGS(LOGL_NOTICE, "worker %u detach report for session %u: window %u ms; releases %u confirmed, %u"
+		     " unconfirmed, %u not issued, %u transport down; %u awaiting CC, %u incoming refused; %u new refused,"
+		     " %u connectionless dropped; %u user(s) unbound\n", w->idx, m->u.state.session_id, r->window_ms,
+		     r->confirmed, r->unconfirmed, r->not_issued, r->not_issued_transport_down, r->pending_conn_conf,
+		     r->refused_incoming, r->refused_new, r->dropped_connectionless, r->users_unbound);
+	}
 	if (sw->att == AWORKER_IPC_ATT_NONE || m->u.state.session_id != sw->session) {
 		LOGS(LOGL_INFO, "worker %u: STATE for session %u is stale; ignored\n", w->idx, m->u.state.session_id);
 		return;

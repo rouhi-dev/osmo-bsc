@@ -13,6 +13,8 @@ OsmoBSC(config-a-worker-pool)# list
   no supervisor-socket
   session-echo-interval <1-3600>
   session-echo-misses <1-100>
+  detach-release-timeout-ms <0-600000>
+  no detach-release-timeout-ms
 ...
 
 OsmoBSC(config-a-worker-pool)# worker 0 ?
@@ -92,6 +94,18 @@ a-worker-pool
  session-echo-misses 4
 ...
 
+OsmoBSC(config-a-worker-pool)# detach-release-timeout-ms 600001
+% Unknown command.
+OsmoBSC(config-a-worker-pool)# detach-release-timeout-ms 250
+% Changes to 'a-worker-pool' take effect after restarting osmo-bsc
+OsmoBSC(config-a-worker-pool)# show running-config
+...
+ session-echo-misses 4
+ detach-release-timeout-ms 250
+...
+
+OsmoBSC(config-a-worker-pool)# no detach-release-timeout-ms
+% Changes to 'a-worker-pool' take effect after restarting osmo-bsc
 OsmoBSC(config-a-worker-pool)# no supervisor-socket
 % Changes to 'a-worker-pool' take effect after restarting osmo-bsc
 OsmoBSC(config-a-worker-pool)# session-echo-interval 2

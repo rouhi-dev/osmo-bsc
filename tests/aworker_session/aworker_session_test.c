@@ -286,6 +286,7 @@ static void write_cfg(const char *path, const char *sock, const char *extra)
 		" supervisor-socket %s\n"
 		" session-echo-interval 1\n"
 		" session-echo-misses 2\n"
+		" detach-release-timeout-ms 0\n"
 		"%s", port, port, sock, extra ? extra : "");
 	OSMO_ASSERT(fclose(f) == 0);
 }

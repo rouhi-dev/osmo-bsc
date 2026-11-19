@@ -323,6 +323,7 @@ S1-S7: the session protocol (S2-5)
   S1 OP_REQUEST      class session  fds 0, decoded by supervisor
   S1 OP_RESULT       class session  fds 0, decoded by client
   S1 every field as encoded; TEXT carries '\n'
+  S1 STATE carries the detach report (users unbound, confirmed, unconfirmed, not issued, pending CC, refused incoming, transport down, refused new, dropped connectionless, window)
   S2 OP_RESULT with a TEXT of 3801 octets: bad-string
   S2 encoders refuse zero identities, unknown reasons/ops/states, index 16, a control character in TEXT; a TEXT longer than 3800 is cut
   S3 STATE session_id 0: bad-value
@@ -347,6 +348,6 @@ S5-S6: a session link (Supervisor <-> client)
   S6 client against a worker: incompatible / incompatible
   S6 STATE travels on a control link; SESSION_CLOSE is refused there
 S7: mutation sweep of the session records
-  100000 mutated records: 9053 accepted, 90947 rejected, 0 not canonical
+  100000 mutated records: 9773 accepted, 90227 rejected, 0 not canonical
 talloc blocks at the end: unchanged
 PASSED

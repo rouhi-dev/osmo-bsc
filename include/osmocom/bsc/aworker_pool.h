@@ -168,7 +168,13 @@ struct aworker_pool_cfg {
 	char *supervisor_socket;
 	unsigned int session_echo_interval;	/*!< seconds between session ECHO_REQs (D-S12) */
 	unsigned int session_echo_misses;	/*!< consecutive misses that count as the threshold (D-S12) */
+	/*! A detaching worker's confirmation window for the releases it requested (S2-6, SUP 10.1 step 3), in ms.
+	 * D-S9: NO default until the protocol measurements are approved -- bsc-aworker with a supervisor-socket refuses
+	 * to start without it. A worker without it (no Supervisor sessions) uses 0. */
+	bool detach_release_timeout_set;
+	unsigned int detach_release_timeout_ms;
 };
+#define AWORKER_DETACH_RELEASE_TIMEOUT_MAX_MS	600000
 
 /* Configuration and VTY */
 struct aworker_pool_cfg *aworker_pool_cfg(void);

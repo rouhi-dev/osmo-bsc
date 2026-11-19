@@ -22,6 +22,16 @@ W9: GOODBYE ends the worker
   exit 0
 W10: an SCCP-user record on the control link closes it: the worker exits
   exit 67
+W12: detaching with a window: the users stay bound for exactly the window, then the report
+  the data link is closed at once: yes
+W13: during the window: a second DETACH is ignored, an ATTACH is refused
+  ATTACH(22) during the window: STATE session 22 detached attach-refused, users unbound 0
+  at the end of the window: STATE session 21 detached detach-req, users unbound 1
+  window 300 ms; the report came after 300 ms, not before
+W14: a CR without any transport (no STP): libosmo-sigtran ends the connection at once; the detach finds nothing to release
+  the BSC got: SCU_UP N-DISCONNECT.ind
+  DETACH(23): STATE session 23 detached detach-req, users unbound 1
+  report: transport down 0, pending CC 0, not issued 0, confirmed 0, unconfirmed 0
 W11: osmo-bsc's worker (legacy): one link for control and SCCP users, as before; no ATTACH
   USER_BIND on the one link: USER_BIND_RESULT 0
   ATTACH to a legacy worker: exit 67

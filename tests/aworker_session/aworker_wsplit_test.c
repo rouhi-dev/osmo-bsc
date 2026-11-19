@@ -45,6 +45,7 @@
 #include <osmocom/core/talloc.h>
 #include <osmocom/core/utils.h>
 
+#include <osmocom/sigtran/sccp_helpers.h>
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_pool.h>
@@ -201,9 +202,12 @@ struct worker {
 	char log[300];
 };
 
-/* bin: the executable to run in its worker role; incarnation 0: no --aworker-incarnation (osmo-bsc's workers). */
-static void worker_start_bin(struct worker *w, const char *bin, unsigned int incarnation, unsigned int sup_classes)
+/* bin: the executable to run in its worker role; incarnation 0: no --aworker-incarnation (osmo-bsc's workers);
+ * window_ms >= 0: 'detach-release-timeout-ms' in the snapshot. */
+static void worker_start_bin_w(struct worker *w, const char *bin, unsigned int incarnation, unsigned int sup_classes,
+			       int window_ms)
 {
+	char win[64] = "";
 	char text[2048], fdarg[16], snaparg[16], incarg[16];
 	int sv[2], logfd;
 	unsigned int port = free_port();
@@ -225,7 +229,9 @@ static void worker_start_bin(struct worker *w, const char *bin, unsigned int inc
 		 "  transport-role client\n"
 		 "a-worker-pool\n"
 		 " workers 1\n"
-		 " worker 0 cs7-instance 0\n", port);
+		 " worker 0 cs7-instance 0\n"
+		 "%s", port, window_ms >= 0 ? (snprintf(win, sizeof(win), " detach-release-timeout-ms %d\n", window_ms), win)
+		 : "");
 	OSMO_ASSERT(aworker_snapshot_create(ctx, 0, text, strlen(text), &w->snap) == 0);
 	OSMO_ASSERT(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
 	snprintf(w->log, sizeof(w->log), "%s/worker.%u.log", g_dir, incarnation);
@@ -253,6 +259,11 @@ static void worker_start_bin(struct worker *w, const char *bin, unsigned int inc
 	}
 	close(sv[1]);
 	sup_alloc(&w->sup, sv[0], sup_classes, incarnation != 0);
+}
+
+static void worker_start_bin(struct worker *w, const char *bin, unsigned int incarnation, unsigned int sup_classes)
+{
+	worker_start_bin_w(w, bin, incarnation, sup_classes, -1);
 }
 
 static void worker_start(struct worker *w, unsigned int incarnation, unsigned int sup_classes)
@@ -331,6 +342,16 @@ static void print_state(const char *what, const struct aworker_ipc_msg *s)
 	printf("  %s: STATE session %u %s %s, users unbound %u\n", what, s->u.state.session_id,
 	       aworker_ipc_attach_state_name(s->u.state.state), aworker_ipc_state_cause_name(s->u.state.cause),
 	       s->u.state.users_unbound);
+}
+
+static void pump_ms(unsigned int ms)
+{
+	struct timespec t0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (ms_since(&t0) < ms) {
+		osmo_select_main(1);
+		usleep(1000);
+	}
 }
 
 /* The other end of a socketpair sees EOF (nobody holds the peer end any more) within ms. */
@@ -483,7 +504,8 @@ static void test_w(void)
 	rc = worker_wait(&w, 10000);
 	printf("  exit %d\n", rc);
 	CHECK(rc == AWORKER_EXIT_OK);
-	CHECK(log_has(&w, "detached from session 5 (detach-req): 1 SCCP user(s) unbound; SS7 and SCTP unchanged"));
+	CHECK(log_has(&w, "detached from session 5 (detach-req) after"));
+	CHECK(log_has(&w, "1 SCCP user(s) unbound; releases: 0 confirmed"));
 	CHECK(log_has(&w, "data link of session 8 closed: peer-eof (0): the BSC end is gone"));
 	worker_end(&w);
 
@@ -496,6 +518,92 @@ static void test_w(void)
 	printf("  exit %d\n", rc);
 	CHECK(rc == AWORKER_EXIT_LINK);
 	CHECK(log_has(&w, "which this link does not carry"));
+	worker_end(&w);
+
+	printf("W12: detaching with a window: the users stay bound for exactly the window, then the report\n");
+	worker_start_bin_w(&w, g_bin, INC, AWORKER_IPC_CLASS_CONTROL, 300);
+	WAIT_FOR(w.sup.last.type == AWORKER_IPC_MT_CS7_INFO || w.sup.closed, 10000);
+	s = attach(&w, 21, INC, &fd);
+	bsc_alloc(&bsc, fd, 21);
+	WAIT_FOR(bsc.ready, 5000);
+	OSMO_ASSERT(aworker_ipc_enc_user_bind(ctx, &msg, 1, 0, 254, "msc-0") == 0);
+	CHECK(aworker_ipc_link_send(bsc.link, msg, NULL) == 0);
+	WAIT_FOR(bsc.rx, 5000);
+	{
+		struct timespec t0;
+		unsigned int n = w.sup.n_state, ms;
+		struct msgb *d;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &d, 21) == 0);
+		CHECK(aworker_ipc_link_send(w.sup.link, d, NULL) == 0);
+		WAIT_FOR(bsc.closed, 2000);
+		printf("  the data link is closed at once: %s\n", bsc.closed && ms_since(&t0) < 250 ? "yes" : "NO");
+		CHECK(bsc.closed && ms_since(&t0) < 250);
+
+		printf("W13: during the window: a second DETACH is ignored, an ATTACH is refused\n");
+		OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &d, 21) == 0);
+		CHECK(aworker_ipc_link_send(w.sup.link, d, NULL) == 0);
+		pump_ms(30);
+		CHECK(w.sup.n_state == n);
+		s = attach(&w, 22, INC, &fd);
+		print_state("ATTACH(22) during the window", s);
+		CHECK(s->u.state.session_id == 22 && s->u.state.cause == AWORKER_IPC_SC_ATTACH_REFUSED);
+		CHECK(eof_within(fd, 2000));
+		close(fd);
+		n = w.sup.n_state;
+		WAIT_FOR(w.sup.n_state > n, 3000);
+		ms = ms_since(&t0);
+		CHECK(w.sup.n_state == n + 1);
+		print_state("at the end of the window", &w.sup.state);
+		printf("  window %u ms; the report came %s\n", w.sup.state.u.state.report.window_ms,
+		       ms >= 290 && ms < 1000 ? "after 300 ms, not before" : "AT THE WRONG TIME");
+		CHECK(w.sup.state.u.state.session_id == 21 && w.sup.state.u.state.cause == AWORKER_IPC_SC_DETACH_REQ
+		      && w.sup.state.u.state.report.window_ms == 300 && w.sup.state.u.state.users_unbound == 1);
+		CHECK(ms >= 290 && ms < 1000);
+	}
+	end_free(&bsc);
+
+	printf("W14: a CR without any transport (no STP): libosmo-sigtran ends the connection at once; the detach finds"
+	       " nothing to release\n");
+	s = attach(&w, 23, INC, &fd);
+	bsc_alloc(&bsc, fd, 23);
+	WAIT_FOR(bsc.ready, 5000);
+	OSMO_ASSERT(aworker_ipc_enc_user_bind(ctx, &msg, 1, 0, 254, "msc-0") == 0);
+	CHECK(aworker_ipc_link_send(bsc.link, msg, NULL) == 0);
+	WAIT_FOR(bsc.rx, 5000);
+	{
+		struct osmo_sccp_addr calling, called;
+		struct msgb *data = msgb_alloc(64, "cr data"), *d;
+		unsigned int n;
+		osmo_sccp_make_addr_pc_ssn(&calling, 187, 254);
+		osmo_sccp_make_addr_pc_ssn(&called, 185, 254);
+		memcpy(msgb_put(data, 3), "\x00\x01\x02", 3);
+		unsigned int rx0 = bsc.rx;
+		OSMO_ASSERT(aworker_ipc_enc_tx_conn_req(ctx, &msg, 1, 77, &calling, &called, data) == 0);
+		CHECK(aworker_ipc_link_send(bsc.link, msg, NULL) == 0);
+		pump_ms(200);
+		printf("  the BSC got: %s%s\n", bsc.rx > rx0 ? aworker_ipc_msg_type_name(bsc.last.type) : "nothing",
+		       bsc.rx > rx0 && bsc.last.type == AWORKER_IPC_MT_SCU_UP
+		       ? (bsc.last.u.scu_up.oph.primitive == OSMO_SCU_PRIM_N_DISCONNECT ? " N-DISCONNECT.ind" : " (other)")
+		       : "");
+		n = w.sup.n_state;
+		OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &d, 23) == 0);
+		CHECK(aworker_ipc_link_send(w.sup.link, d, NULL) == 0);
+		WAIT_FOR(w.sup.n_state > n, 3000);
+		print_state("DETACH(23)", &w.sup.state);
+		printf("  report: transport down %u, pending CC %u, not issued %u, confirmed %u, unconfirmed %u\n",
+		       w.sup.state.u.state.report.not_issued_transport_down, w.sup.state.u.state.report.pending_conn_conf,
+		       w.sup.state.u.state.report.not_issued, w.sup.state.u.state.report.confirmed,
+		       w.sup.state.u.state.report.unconfirmed);
+		CHECK(bsc.rx > rx0 && bsc.last.type == AWORKER_IPC_MT_SCU_UP
+		      && bsc.last.u.scu_up.oph.primitive == OSMO_SCU_PRIM_N_DISCONNECT);
+		CHECK(w.sup.state.u.state.report.not_issued_transport_down == 0 && w.sup.state.u.state.report.unconfirmed == 0
+		      && w.sup.state.u.state.report.pending_conn_conf == 0);
+	}
+	end_free(&bsc);
+	OSMO_ASSERT(aworker_ipc_enc_goodbye(ctx, &msg, AWORKER_IPC_GOODBYE_SHUTDOWN) == 0);
+	CHECK(aworker_ipc_link_send(w.sup.link, msg, NULL) == 0);
+	CHECK(worker_wait(&w, 10000) == AWORKER_EXIT_OK);
 	worker_end(&w);
 
 	if (!g_osmo_bsc)

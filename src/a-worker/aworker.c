@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <osmocom/core/application.h>
@@ -30,6 +31,7 @@
 #include <osmocom/core/msgb.h>
 #include <osmocom/core/select.h>
 #include <osmocom/core/talloc.h>
+#include <osmocom/core/timer.h>
 #include <osmocom/core/utils.h>
 #include <osmocom/sigtran/osmo_ss7.h>
 #include <osmocom/sigtran/sccp_helpers.h>
@@ -65,6 +67,24 @@ struct aworker_wuser {
 	char name[AWORKER_IPC_MAX_USER_NAME + 1];
 	struct aworker_cs7 *cs7;
 	struct osmo_sccp_user *scu;
+	struct llist_head conns;	/*!< struct aworker_wconn (split links only): what a detach must release */
+};
+
+/* Split links (S2-6): an SCCP connection of a user, as far as this worker has seen it go by. */
+enum wconn_state {
+	WC_OUT_PEND,	/* our CR executed, no CC yet (CONN_PEND_OUT / WAIT_CONN_CONF) */
+	WC_IN_PEND,	/* the peer's CR delivered to the BSC, not answered yet (CONN_PEND_IN) */
+	WC_ACTIVE,	/* CC received, or our CC executed */
+	WC_RELEASING,	/* our RLSD requested before the detach (DISCONN_PEND) */
+};
+
+struct aworker_wconn {
+	struct llist_head entry;
+	uint32_t conn_id;
+	enum wconn_state st;
+	bool disconn_requested;		/* WC_OUT_PEND: N-DISCONNECT.req already given */
+	bool watched;			/* detaching: release requested, waiting for its removal */
+	struct timespec rel_at;		/* ... since */
 };
 
 static struct {
@@ -80,6 +100,14 @@ static struct {
 	/* Split links (aworker_split_links): the data link to the attached BSC, NULL while DETACHED. */
 	struct aworker_ipc_link *data;
 	uint32_t session_id;		/*!< the session attached to (valid while data != NULL) */
+	/* DETACHING (S2-6, SUP 10.1): the release window of detach_session is running. */
+	bool detaching;
+	uint32_t detach_session;
+	uint8_t detach_cause;
+	struct aworker_ipc_detach_report rep;
+	struct timespec detach_t0;
+	struct osmo_timer_list win_timer;
+	struct osmo_timer_list poll_timer;
 	uint64_t boot_nonce;		/*!< the Supervisor's, from its HELLO on the control link */
 	struct llist_head cs7s;		/*!< struct aworker_cs7 */
 	struct llist_head users;	/*!< struct aworker_wuser */
@@ -132,6 +160,98 @@ static struct aworker_wuser *user_by_cs7_ssn(uint32_t cs7_id, uint16_t ssn)
 			return wu;
 	}
 	return NULL;
+}
+
+/***********************************************************************
+ * Split links: SCCP connections a detach must release (S2-6)
+ ***********************************************************************/
+
+static unsigned int ms_since_ts(const struct timespec *t0)
+{
+	struct timespec t;
+	osmo_clock_gettime(CLOCK_MONOTONIC, &t);
+	return (t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000;
+}
+
+static struct aworker_wconn *wconn_find(struct aworker_wuser *wu, uint32_t conn_id)
+{
+	struct aworker_wconn *c;
+
+	llist_for_each_entry(c, &wu->conns, entry) {
+		if (c->conn_id == conn_id)
+			return c;
+	}
+	return NULL;
+}
+
+static struct aworker_wconn *wconn_set(struct aworker_wuser *wu, uint32_t conn_id, enum wconn_state st)
+{
+	struct aworker_wconn *c = wconn_find(wu, conn_id);
+
+	if (!c) {
+		c = talloc_zero(wu, struct aworker_wconn);
+		if (!c)
+			return NULL;
+		c->conn_id = conn_id;
+		llist_add_tail(&c->entry, &wu->conns);
+	}
+	c->st = st;
+	return c;
+}
+
+static void wconn_del(struct aworker_wconn *c)
+{
+	llist_del(&c->entry);
+	talloc_free(c);
+}
+
+/* An executed TX_CONN_REQ / TX_CONN_RESP / TX_DISCONN (the helper returned >= 0). */
+static void track_tx(struct aworker_wuser *wu, uint8_t type, uint32_t conn_id)
+{
+	struct aworker_wconn *c = wconn_find(wu, conn_id);
+
+	switch (type) {
+	case AWORKER_IPC_MT_TX_CONN_REQ:
+		wconn_set(wu, conn_id, WC_OUT_PEND);
+		return;
+	case AWORKER_IPC_MT_TX_CONN_RESP:
+		wconn_set(wu, conn_id, WC_ACTIVE);
+		return;
+	case AWORKER_IPC_MT_TX_DISCONN:
+		if (!c)
+			return;
+		if (c->st == WC_ACTIVE)
+			c->st = WC_RELEASING;
+		else if (c->st == WC_OUT_PEND)
+			c->disconn_requested = true;
+		else if (c->st == WC_IN_PEND)
+			wconn_del(c);	/* CREF: the connection is gone */
+		return;
+	default:
+		return;
+	}
+}
+
+/* An indication delivered (or, detaching, received) for a user. */
+static void track_up(struct aworker_wuser *wu, const struct osmo_scu_prim *prim)
+{
+	struct aworker_wconn *c;
+
+	switch (OSMO_PRIM_HDR(&prim->oph)) {
+	case OSMO_PRIM(OSMO_SCU_PRIM_N_CONNECT, PRIM_OP_INDICATION):
+		wconn_set(wu, prim->u.connect.conn_id, WC_IN_PEND);
+		return;
+	case OSMO_PRIM(OSMO_SCU_PRIM_N_CONNECT, PRIM_OP_CONFIRM):
+		if ((c = wconn_find(wu, prim->u.connect.conn_id)) && c->st == WC_OUT_PEND)
+			c->st = WC_ACTIVE;
+		return;
+	case OSMO_PRIM(OSMO_SCU_PRIM_N_DISCONNECT, PRIM_OP_INDICATION):
+		if ((c = wconn_find(wu, prim->u.disconnect.conn_id)) && !c->watched)
+			wconn_del(c);	/* a watched one is counted by the poll */
+		return;
+	default:
+		return;
+	}
 }
 
 /* The link SCCP-user traffic uses: the data link (split links; NULL while detached), or the one link (legacy). */
@@ -257,6 +377,32 @@ static int worker_sap_up(struct osmo_prim_hdr *oph, void *_scu)
 
 	OSMO_ASSERT(wu);
 
+	/* DETACHING (S2-6, SUP 10.1 step 1): nothing reaches a BSC any more. A new connection is refused at once, a
+	 * connectionless indication is dropped and counted; the others only update what the release is waiting for. */
+	if (g_w.detaching) {
+		switch (OSMO_PRIM_HDR(oph)) {
+		case OSMO_PRIM(OSMO_SCU_PRIM_N_CONNECT, PRIM_OP_INDICATION):
+			rc = osmo_sccp_tx_disconn(scu, prim->u.connect.conn_id, NULL, 0);
+			g_w.rep.refused_new++;
+			LOGWU(wu, LOGL_NOTICE, "detaching: new connection %u refused (CREF, rc %d)\n",
+			      prim->u.connect.conn_id, rc);
+			break;
+		case OSMO_PRIM(OSMO_SCU_PRIM_N_UNITDATA, PRIM_OP_INDICATION):
+		case OSMO_PRIM(OSMO_SCU_PRIM_N_NOTICE, PRIM_OP_INDICATION):
+		case OSMO_PRIM(OSMO_SCU_PRIM_N_STATE, PRIM_OP_INDICATION):
+		case OSMO_PRIM(OSMO_SCU_PRIM_N_PCSTATE, PRIM_OP_INDICATION):
+			g_w.rep.dropped_connectionless++;
+			break;
+		default:
+			track_up(wu, prim);
+			break;
+		}
+		msgb_free(oph->msg);
+		return 0;
+	}
+	if (aworker_split_links)
+		track_up(wu, prim);
+
 	/* N-STATE.ind and N-PCSTATE.ind carry no user data in this protocol (and osmo-bsc reads none). */
 	if (oph->primitive != OSMO_SCU_PRIM_N_STATE && oph->primitive != OSMO_SCU_PRIM_N_PCSTATE
 	    && oph->msg && msgb_l2(oph->msg) && msgb_l2len(oph->msg) > 0) {
@@ -322,6 +468,7 @@ static void handle_user_bind(const struct aworker_ipc_msg *m)
 	wu->ssn = b->ssn;
 	OSMO_STRLCPY_ARRAY(wu->name, b->name);
 	wu->cs7 = cs7;
+	INIT_LLIST_HEAD(&wu->conns);
 
 	wu->scu = osmo_sccp_user_bind(cs7->sccp, wu->name, worker_sap_up, wu->ssn);
 	if (!wu->scu) {
@@ -436,6 +583,8 @@ static void handle_tx(const struct aworker_ipc_msg *m)
 					       m->u.tx_conn_req.calling_present ? &m->u.tx_conn_req.calling
 										: NULL,
 					       &m->u.tx_conn_req.called, data);
+		if (aworker_split_links && rc >= 0)
+			track_tx(wu, m->type, conn_id);
 		tx_executed(wu, m, rc, conn_id);
 		return;
 
@@ -445,6 +594,8 @@ static void handle_tx(const struct aworker_ipc_msg *m)
 			return;
 		}
 		rc = osmo_sccp_tx_conn_resp(wu->scu, conn_id, &m->u.tx_conn_resp.resp, m->data.buf, m->data.len);
+		if (aworker_split_links && rc >= 0)
+			track_tx(wu, m->type, conn_id);
 		tx_executed(wu, m, rc, conn_id);
 		return;
 
@@ -467,6 +618,8 @@ static void handle_tx(const struct aworker_ipc_msg *m)
 		rc = osmo_sccp_tx_disconn(wu->scu, conn_id,
 					  m->u.tx_disconn.resp_present ? &m->u.tx_disconn.resp : NULL,
 					  m->u.tx_disconn.cause);
+		if (aworker_split_links && rc >= 0)
+			track_tx(wu, m->type, conn_id);
 		tx_executed(wu, m, rc, conn_id);
 		return;
 
@@ -560,27 +713,176 @@ static void send_state(uint32_t session_id, uint8_t state, uint8_t cause, uint16
 	ctrl_send(rec, "STATE");
 }
 
-/* Minimal detach (S2-5): unbind every SCCP user, close the data link, report. SS7/ASP/SCTP stay as they are. */
-static void detach(uint8_t cause)
+/* Is the Application Server of this cs7 instance active (can anything be sent at all)? */
+static bool cs7_transport_up(const struct aworker_cs7 *c)
+{
+	struct osmo_ss7_as *as = osmo_ss7_as_find_by_proto(c->ss7, c->proto);
+	return as && osmo_ss7_as_active(as);
+}
+
+/* The end of the window (SUP 10.1 steps 4 and 5): what is still watched is unconfirmed; unbind every SCCP user
+ * (libosmo-sigtran frees what remains, silently); DETACHED, with the report. */
+static void detach_finish(void)
 {
 	struct aworker_wuser *wu, *wu2;
-	uint32_t session_id = g_w.session_id;
+	struct aworker_wconn *c, *c2;
 	unsigned int n = 0;
 
-	if (!g_w.data)
-		return;
+	osmo_timer_del(&g_w.win_timer);
+	osmo_timer_del(&g_w.poll_timer);
 	llist_for_each_entry_safe(wu, wu2, &g_w.users, entry) {
+		llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
+			if (!c->watched)
+				continue;
+			if (osmo_sccp_conn_id_exists(wu->cs7->sccp, c->conn_id)) {
+				g_w.rep.unconfirmed++;
+				LOGWU(wu, LOGL_NOTICE, "detach: connection %u not released within %u ms\n", c->conn_id,
+				      g_w.rep.window_ms);
+			} else {
+				g_w.rep.confirmed++;
+			}
+		}
 		LOGWU(wu, LOGL_NOTICE, "SCCP user unbound (detach)\n");
 		user_free(wu);
 		n++;
 	}
+	g_w.rep.users_unbound = (uint16_t)OSMO_MIN(n, 0xffff);
+	g_w.detaching = false;
+	LOGAW(LOGL_NOTICE, "detached from session %u (%s) after %u ms: %u SCCP user(s) unbound; releases: %u confirmed,"
+	      " %u unconfirmed, %u not issued, %u transport down; %u awaiting CC, %u incoming refused; during the window"
+	      " %u new refused, %u connectionless dropped; SS7 and SCTP unchanged\n", g_w.detach_session,
+	      aworker_ipc_state_cause_name(g_w.detach_cause), ms_since_ts(&g_w.detach_t0), n, g_w.rep.confirmed,
+	      g_w.rep.unconfirmed, g_w.rep.not_issued, g_w.rep.not_issued_transport_down, g_w.rep.pending_conn_conf,
+	      g_w.rep.refused_incoming, g_w.rep.refused_new, g_w.rep.dropped_connectionless);
+	{
+		struct msgb *rec;
+		if (aworker_ipc_enc_state_report(g_w.ctx, &rec, g_w.detach_session, AWORKER_IPC_ATT_DETACHED,
+						 g_w.detach_cause, &g_w.rep) == 0)
+			ctrl_send(rec, "STATE");
+	}
+}
+
+/* During the window: a watched connection that is gone was released by the peer (its RLC, or its own RLSD). */
+static bool detach_poll(void)
+{
+	struct aworker_wuser *wu;
+	struct aworker_wconn *c, *c2;
+	bool any = false;
+
+	llist_for_each_entry(wu, &g_w.users, entry) {
+		llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
+			if (!c->watched)
+				continue;
+			if (osmo_sccp_conn_id_exists(wu->cs7->sccp, c->conn_id)) {
+				any = true;
+				continue;
+			}
+			g_w.rep.confirmed++;
+			LOGWU(wu, LOGL_NOTICE, "detach: connection %u released, gone %u ms after the request\n",
+			      c->conn_id, ms_since_ts(&c->rel_at));
+			wconn_del(c);
+		}
+	}
+	return any;
+}
+
+static void poll_timer_cb(void *data)
+{
+	if (g_w.detaching && detach_poll())
+		osmo_timer_schedule(&g_w.poll_timer, 0, 2000);
+}
+
+static void win_timer_cb(void *data)
+{
+	if (!g_w.detaching)
+		return;
+	detach_poll();
+	detach_finish();
+}
+
+/* DETACHING (S2-6, SUP 10.1): stop accepting, request the release of every SCCP connection that still exists, wait
+ * for the window, then unbind and report. SS7, ASP/AS and SCTP are never touched. */
+static void detach(uint8_t cause)
+{
+	const struct aworker_pool_cfg *cfg = aworker_pool_cfg();
+	struct aworker_wuser *wu;
+	struct aworker_wconn *c, *c2;
+	unsigned int watched = 0;
+	int rc;
+
+	if (!g_w.data || g_w.detaching)
+		return;
 	/* Freed here even from within its own call-back: the link defers that until the call-back returns. */
 	aworker_ipc_link_free(g_w.data);
 	g_w.data = NULL;
+	g_w.detaching = true;
+	g_w.detach_session = g_w.session_id;
 	g_w.session_id = 0;
-	LOGAW(LOGL_NOTICE, "detached from session %u (%s): %u SCCP user(s) unbound; SS7 and SCTP unchanged\n",
-	      session_id, aworker_ipc_state_cause_name(cause), n);
-	send_state(session_id, AWORKER_IPC_ATT_DETACHED, cause, (uint16_t)OSMO_MIN(n, 0xffff));
+	g_w.detach_cause = cause;
+	memset(&g_w.rep, 0, sizeof(g_w.rep));
+	/* D-S9: no default; without a configured window (no Supervisor sessions) the release is requested and the users
+	 * are unbound right after. */
+	g_w.rep.window_ms = cfg->detach_release_timeout_set ? cfg->detach_release_timeout_ms : 0;
+	osmo_clock_gettime(CLOCK_MONOTONIC, &g_w.detach_t0);
+
+	llist_for_each_entry(wu, &g_w.users, entry) {
+		llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
+			if (!osmo_sccp_conn_id_exists(wu->cs7->sccp, c->conn_id)) {
+				wconn_del(c);	/* ended already */
+				continue;
+			}
+			if (!cs7_transport_up(wu->cs7)) {
+				g_w.rep.not_issued_transport_down++;
+				wconn_del(c);
+				continue;
+			}
+			switch (c->st) {
+			case WC_RELEASING:
+				/* A release is in progress (DISCONN_PEND): no second RLSD (case D1). */
+				c->watched = true;
+				osmo_clock_gettime(CLOCK_MONOTONIC, &c->rel_at);
+				watched++;
+				continue;
+			case WC_ACTIVE:
+				osmo_clock_gettime(CLOCK_MONOTONIC, &c->rel_at);
+				rc = osmo_sccp_tx_disconn(wu->scu, c->conn_id, NULL, 0);
+				if (rc < 0) {
+					g_w.rep.not_issued++;
+					LOGWU(wu, LOGL_ERROR, "detach: release of connection %u not issued: rc %d\n",
+					      c->conn_id, rc);
+					wconn_del(c);
+					continue;
+				}
+				c->watched = true;
+				watched++;
+				continue;
+			case WC_OUT_PEND:
+				/* Our CR is not confirmed yet: SCOC sends no RLSD now (CONN_PEND_OUT -> WAIT_CONN_CONF). */
+				rc = c->disconn_requested ? 0 : osmo_sccp_tx_disconn(wu->scu, c->conn_id, NULL, 0);
+				if (rc < 0)
+					g_w.rep.not_issued++;
+				else
+					g_w.rep.pending_conn_conf++;
+				wconn_del(c);
+				continue;
+			case WC_IN_PEND:
+				/* The peer's CR not answered: refused (CREF). */
+				rc = osmo_sccp_tx_disconn(wu->scu, c->conn_id, NULL, 0);
+				if (rc < 0)
+					g_w.rep.not_issued++;
+				else
+					g_w.rep.refused_incoming++;
+				wconn_del(c);
+				continue;
+			}
+		}
+	}
+	LOGAW(LOGL_NOTICE, "detaching from session %u (%s): %u release(s) requested or in progress, window %u ms\n",
+	      g_w.detach_session, aworker_ipc_state_cause_name(cause), watched, g_w.rep.window_ms);
+	if (watched)
+		osmo_timer_schedule(&g_w.poll_timer, 0, 2000);
+	/* Unbind exactly at the window's end (E1), also when everything was confirmed earlier. */
+	osmo_timer_schedule(&g_w.win_timer, g_w.rep.window_ms / 1000, (g_w.rep.window_ms % 1000) * 1000);
 }
 
 static void d_ready_cb(struct aworker_ipc_link *link, const struct aworker_ipc_hello *peer)
@@ -630,6 +932,12 @@ static void handle_attach(struct aworker_ipc_link *link, const struct aworker_ip
 	};
 	int fd, rc;
 
+	if (g_w.detaching) {
+		LOGAW(LOGL_ERROR, "ATTACH to session %u refused: still detaching from session %u\n",
+		      m->u.attach.session_id, g_w.detach_session);
+		send_state(m->u.attach.session_id, AWORKER_IPC_ATT_DETACHED, AWORKER_IPC_SC_ATTACH_REFUSED, 0);
+		return;
+	}
 	if (g_w.data) {
 		/* The descriptor is not taken: the link closes it when this call-back returns. */
 		LOGAW(LOGL_ERROR, "ATTACH to session %u refused: attached to session %u (ATTACH only while"
@@ -664,6 +972,11 @@ static void handle_detach(const struct aworker_ipc_msg *m)
 {
 	if (g_w.data && g_w.session_id == m->u.detach.session_id) {
 		detach(AWORKER_IPC_SC_DETACH_REQ);
+		return;
+	}
+	if (g_w.detaching && g_w.detach_session == m->u.detach.session_id) {
+		/* Its STATE follows at the end of the window. */
+		LOGAW(LOGL_INFO, "DETACH from session %u: detaching already\n", m->u.detach.session_id);
 		return;
 	}
 	/* Idempotent: not attached to that session (any more). */
@@ -881,6 +1194,9 @@ static void worker_cleanup(void)
 {
 	struct aworker_wuser *wu, *wu2;
 
+	osmo_timer_del(&g_w.win_timer);
+	osmo_timer_del(&g_w.poll_timer);
+	g_w.detaching = false;
 	llist_for_each_entry_safe(wu, wu2, &g_w.users, entry)
 		user_free(wu);
 	if (g_w.data) {
@@ -983,6 +1299,8 @@ void aworker_run(void *ctx, int fd, unsigned int worker_idx, const char *cfg_fil
 	g_w.exit_code = AWORKER_EXIT_OK;
 	INIT_LLIST_HEAD(&g_w.cs7s);
 	INIT_LLIST_HEAD(&g_w.users);
+	osmo_timer_setup(&g_w.win_timer, win_timer_cb, NULL);
+	osmo_timer_setup(&g_w.poll_timer, poll_timer_cb, NULL);
 	cfg.pid = (uint32_t)getpid();
 
 	/* aworker_ipc_link_alloc() refuses to run unless SIGPIPE is ignored. */

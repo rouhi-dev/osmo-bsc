@@ -50,5 +50,10 @@ void aworker_client_dump_vty(struct vty *vty);
 /*! The session's state name (DISCONNECTED, CONNECTING, OPENING, ACTIVE, STOPPED) and id (0: none). */
 const char *aworker_client_state(unsigned int *session_id);
 
+/*! 'a-worker-pool reset worker N' in supervisor mode (SUP 5.2): forwarded to the Supervisor as the operator's
+ * RESET_WORKER, over a connection of its own; its result is logged. \returns 0 if the request is under way, -EBUSY if
+ * one is already, -errno if the Supervisor cannot be reached. */
+int aworker_client_forward_reset(unsigned int idx);
+
 /*! Test only: what a configuration reject does instead of exit(1). */
 void aworker_client_set_fatal_cb(void (*cb)(const char *why));

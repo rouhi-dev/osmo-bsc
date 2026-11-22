@@ -18,12 +18,14 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <osmocom/core/talloc.h>
 #include <osmocom/core/utils.h>
 #include <osmocom/vty/command.h>
 #include <osmocom/vty/vty.h>
 
+#include <osmocom/bsc/aworker_client.h>
 #include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/vty.h>
 
@@ -428,6 +430,16 @@ DEFUN(aworker_reset_worker, aworker_reset_worker_cmd,
 		return CMD_WARNING;
 	case -EINVAL:
 		vty_out(vty, "%% there is no worker %u%s", idx, VTY_NEWLINE);
+		return CMD_WARNING;
+	case -EOPNOTSUPP:
+		/* Supervisor mode: the Supervisor runs the workers; forward it (SUP 5.2). */
+		rc = aworker_client_forward_reset(idx);
+		if (rc == 0) {
+			vty_out(vty, "reset of worker %u forwarded to the Supervisor; its answer is logged%s", idx,
+				VTY_NEWLINE);
+			return CMD_SUCCESS;
+		}
+		vty_out(vty, "%% cannot forward the reset to the Supervisor: %s%s", strerror(-rc), VTY_NEWLINE);
 		return CMD_WARNING;
 	default:
 		vty_out(vty, "%% the A-worker pool is not running%s", VTY_NEWLINE);

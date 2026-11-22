@@ -98,6 +98,7 @@ static struct {
 #define LOGC(lvl, fmt, args...) LOGPAW(lvl, "session client: " fmt, ## args)
 
 static void connect_now(void);
+static void op_stop(void);
 
 void aworker_client_set_fatal_cb(void (*cb)(const char *why))
 {
@@ -411,6 +412,7 @@ void aworker_client_stop(void)
 		}
 	}
 	g_c.state = C_STOPPED;
+	op_stop();
 	if (g_c.link) {
 		aworker_ipc_link_free(g_c.link);
 		g_c.link = NULL;
@@ -418,6 +420,95 @@ void aworker_client_stop(void)
 	/* Client mode: closes only our data links; no GOODBYE, no signal. */
 	aworker_pool_stop();
 	g_c.started = false;
+}
+
+/***********************************************************************
+ * 'a-worker-pool reset worker N', forwarded (operator connection)
+ ***********************************************************************/
+
+static struct {
+	struct aworker_ipc_link *link;
+	uint16_t idx;
+	bool sent;
+} g_op;
+
+static void op_ready_cb(struct aworker_ipc_link *link, const struct aworker_ipc_hello *peer)
+{
+	struct msgb *msg;
+
+	if (aworker_ipc_enc_op_request(g_c.ctx, &msg, AWORKER_IPC_OP_RESET_WORKER, g_op.idx) == 0
+	    && aworker_ipc_link_send(link, msg, NULL) == 0)
+		g_op.sent = true;
+	else
+		aworker_ipc_link_close(link);
+}
+
+static void op_rx_cb(struct aworker_ipc_link *link, const struct aworker_ipc_msg *m)
+{
+	if (m->type == AWORKER_IPC_MT_OP_RESULT)
+		LOGC(m->u.op_result.rc ? LOGL_ERROR : LOGL_NOTICE, "reset of worker %u, forwarded to the Supervisor: %s"
+		     " (%.*s)\n", g_op.idx, m->u.op_result.rc ? strerror(-m->u.op_result.rc) : "done", m->text.len,
+		     (const char *)m->text.buf);
+	aworker_ipc_link_free(link);
+	g_op.link = NULL;
+}
+
+static void op_closed_cb(struct aworker_ipc_link *link, const struct aworker_ipc_link_close_info *info)
+{
+	LOGC(LOGL_ERROR, "reset of worker %u, forwarded to the Supervisor: no answer (%s)\n", g_op.idx,
+	     aworker_ipc_close_reason_name(info->reason));
+	aworker_ipc_link_free(link);
+	g_op.link = NULL;
+}
+
+static const struct aworker_ipc_link_ops op_ops = {
+	.ready_cb = op_ready_cb,
+	.rx_cb = op_rx_cb,
+	.closed_cb = op_closed_cb,
+};
+
+static void op_stop(void)
+{
+	if (g_op.link) {
+		aworker_ipc_link_free(g_op.link);
+		g_op.link = NULL;
+	}
+}
+
+int aworker_client_forward_reset(unsigned int idx)
+{
+	struct aworker_ipc_link_cfg cfg = {
+		.role = AWORKER_IPC_ROLE_CLIENT,
+		.pid = (uint32_t)getpid(),
+		.ident = aworker_program_name,
+		.log_cat = aworker_log_cat,
+		.classes = AWORKER_IPC_CLASS_SESSION,
+	};
+	struct sockaddr_un sun = { .sun_family = AF_UNIX };
+	int fd, rc;
+
+	if (!g_c.started || g_c.state == C_STOPPED)
+		return -ENODEV;
+	if (g_op.link)
+		return -EBUSY;
+	OSMO_STRLCPY_ARRAY(sun.sun_path, g_c.path);
+	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (fd < 0 || connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+		rc = -errno;
+		if (fd >= 0)
+			close(fd);
+		return rc;
+	}
+	rc = aworker_ipc_link_alloc(&g_op.link, g_c.ctx, fd, &cfg, &op_ops, NULL);
+	if (rc < 0) {
+		close(fd);
+		g_op.link = NULL;
+		return rc;
+	}
+	g_op.idx = idx;
+	g_op.sent = false;
+	LOGC(LOGL_NOTICE, "reset of worker %u forwarded to the Supervisor\n", idx);
+	return 0;
 }
 
 const char *aworker_client_state(unsigned int *session_id)

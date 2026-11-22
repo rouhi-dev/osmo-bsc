@@ -41,6 +41,7 @@
 #include <osmocom/bsc/lb.h>
 #include <osmocom/bsc/meas_feed.h>
 #include <osmocom/bsc/aworker.h>
+#include <osmocom/bsc/aworker_client.h>
 #include <osmocom/bsc/aworker_log.h>
 #include <osmocom/bsc/aworker_pool.h>
 
@@ -971,9 +972,31 @@ int main(int argc, char **argv)
 		exit(1);
 	}
 
-	/* Start the A-workers now: this process has not opened any socket of its own yet, so a worker -- which
-	 * is fork()ed and exec()ed here -- cannot inherit one. */
-	if (aworker_pool_enabled()) {
+	/* Supervisor mode (S2-7, 'mode supervisor'): the bsc-aworker Supervisor runs the workers; this process starts,
+	 * signals and restarts none. It attaches to them over the Supervisor's socket (aworker_client.h), so the pool
+	 * here holds only the data links of the current session. */
+	if (aworker_pool_client_mode()) {
+		if (aworker_pool_client_check() < 0) {
+			fprintf(stderr, "The A-worker pool configuration does not suit 'mode supervisor'. exiting.\n");
+			exit(1);
+		}
+		if (aworker_pool_check_main_cs7() < 0) {
+			fprintf(stderr, "The A-worker pool configuration is inconsistent. exiting.\n");
+			exit(1);
+		}
+		if (check_aworker_ownership() < 0) {
+			fprintf(stderr, "The A-worker pool configuration is inconsistent (see the log). exiting.\n");
+			exit(1);
+		}
+		/* The IPC links refuse to run unless SIGPIPE is ignored. */
+		osmo_init_ignore_signals();
+		if (aworker_client_start(tall_bsc_ctx) < 0) {
+			fprintf(stderr, "Cannot attach to the A-worker Supervisor. exiting.\n");
+			exit(1);
+		}
+	} else if (aworker_pool_enabled()) {
+		/* Start the A-workers now: this process has not opened any socket of its own yet, so a worker --
+		 * which is fork()ed and exec()ed here -- cannot inherit one. */
 		if (daemonize) {
 			fprintf(stderr, "'a-worker-pool' cannot be used with -D / --daemonize: daemonizing"
 					" forks away the parent process of the workers, which could then"
@@ -1099,6 +1122,11 @@ int main(int argc, char **argv)
 		osmo_select_main_ctx(0);
 	}
 
+	if (aworker_pool_client_mode()) {
+		/* Supervisor mode: SESSION_CLOSE; the workers are the Supervisor's and stay up (no GOODBYE). */
+		aworker_client_stop();
+		return 0;
+	}
 	/* Send GOODBYE to the A-workers and collect them, so that no worker outlives osmo-bsc. */
 	aworker_pool_stop();
 

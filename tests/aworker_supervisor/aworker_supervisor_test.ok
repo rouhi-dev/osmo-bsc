@@ -34,9 +34,8 @@ C: the Supervisor's configuration (aworker_pool_supervisor_read_config())
   an invalid command in a log target:
     result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target yes
     says: cannot be parsed
-  supervisor-socket without detach-release-timeout-ms:
-    result -EINVAL; supervisor mode no; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
-    says: has no default yet (D-S9)
+  supervisor-socket without detach-release-timeout-ms (the default applies):
+    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
   supervisor-socket with detach-release-timeout-ms:
     result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
 PASSED

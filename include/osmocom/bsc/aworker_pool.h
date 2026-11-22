@@ -169,12 +169,14 @@ struct aworker_pool_cfg {
 	unsigned int session_echo_interval;	/*!< seconds between session ECHO_REQs (D-S12) */
 	unsigned int session_echo_misses;	/*!< consecutive misses that count as the threshold (D-S12) */
 	/*! A detaching worker's confirmation window for the releases it requested (S2-6, SUP 10.1 step 3), in ms.
-	 * D-S9: NO default until the protocol measurements are approved -- bsc-aworker with a supervisor-socket refuses
-	 * to start without it. A worker without it (no Supervisor sessions) uses 0. */
-	bool detach_release_timeout_set;
+	 * D-S9, decided 2026-11-22 from the plan 13.4 measurements: AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS. */
 	unsigned int detach_release_timeout_ms;
 };
 #define AWORKER_DETACH_RELEASE_TIMEOUT_MAX_MS	600000
+/* D-S9: measured confirmation latency was the round trip + at most ~10 ms (200 connections); 2 s leaves a wide margin
+ * for MSC processing and WAN round trips, stays far below T(rel) (10 s), and bounds false availability and the wait
+ * for the next BSC to 2 s. */
+#define AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS	2000
 
 /* Configuration and VTY */
 struct aworker_pool_cfg *aworker_pool_cfg(void);

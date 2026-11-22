@@ -301,11 +301,10 @@ DEFUN_ATTR(cfg_aworker_session_echo_misses, cfg_aworker_session_echo_misses_cmd,
 DEFUN_ATTR(cfg_aworker_detach_release_timeout, cfg_aworker_detach_release_timeout_cmd,
 	   "detach-release-timeout-ms <0-600000>",
 	   "How long a worker whose BSC session ends waits for the MSC to confirm the release of its SCCP connections"
-	   " before it unbinds its SCCP users (D-S9: no default yet; required with 'supervisor-socket')\n"
-	   "Milliseconds; 0: unbind right after requesting the releases\n",
+	   " before it unbinds its SCCP users\n"
+	   "Milliseconds (default 2000); 0: unbind right after requesting the releases\n",
 	   CMD_ATTR_IMMEDIATE)
 {
-	aworker_pool_cfg()->detach_release_timeout_set = true;
 	aworker_pool_cfg()->detach_release_timeout_ms = atoi(argv[0]);
 	AWORKER_RESTART_NOTE(vty);
 	return CMD_SUCCESS;
@@ -313,11 +312,10 @@ DEFUN_ATTR(cfg_aworker_detach_release_timeout, cfg_aworker_detach_release_timeou
 
 DEFUN_ATTR(cfg_aworker_no_detach_release_timeout, cfg_aworker_no_detach_release_timeout_cmd,
 	   "no detach-release-timeout-ms",
-	   NO_STR "No detach release window configured (the default; bsc-aworker with a supervisor-socket refuses it)\n",
+	   NO_STR "The default detach release window (2000 ms)\n",
 	   CMD_ATTR_IMMEDIATE)
 {
-	aworker_pool_cfg()->detach_release_timeout_set = false;
-	aworker_pool_cfg()->detach_release_timeout_ms = 0;
+	aworker_pool_cfg()->detach_release_timeout_ms = AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS;
 	AWORKER_RESTART_NOTE(vty);
 	return CMD_SUCCESS;
 }
@@ -347,7 +345,7 @@ static int config_write_aworker_pool(struct vty *vty)
 		   || cfg->supervisor_socket
 		   || cfg->session_echo_interval != AWORKER_SESSION_ECHO_INTERVAL_DEFAULT
 		   || cfg->session_echo_misses != AWORKER_SESSION_ECHO_MISSES_DEFAULT
-		   || cfg->detach_release_timeout_set;
+		   || cfg->detach_release_timeout_ms != AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS;
 
 	for (i = 0; i < AWORKER_POOL_MAX_WORKERS; i++) {
 		if (cfg->cfg_file[i] || cfg->has_cs7_instance[i])
@@ -383,7 +381,7 @@ static int config_write_aworker_pool(struct vty *vty)
 		vty_out(vty, " session-echo-interval %u%s", cfg->session_echo_interval, VTY_NEWLINE);
 	if (cfg->session_echo_misses != AWORKER_SESSION_ECHO_MISSES_DEFAULT)
 		vty_out(vty, " session-echo-misses %u%s", cfg->session_echo_misses, VTY_NEWLINE);
-	if (cfg->detach_release_timeout_set)
+	if (cfg->detach_release_timeout_ms != AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS)
 		vty_out(vty, " detach-release-timeout-ms %u%s", cfg->detach_release_timeout_ms, VTY_NEWLINE);
 	return CMD_SUCCESS;
 }

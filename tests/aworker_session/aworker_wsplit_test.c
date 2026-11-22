@@ -417,6 +417,9 @@ static void test_w(void)
 	printf("W4: DETACH: users unbound, the data link closed (EOF at the BSC end)\n");
 	s = detach_req(&w, 5);
 	print_state("DETACH(5)", s);
+	/* no 'detach-release-timeout-ms' in this worker's snapshot: the D-S9 default applies */
+	printf("  window applied: %u ms\n", s->u.state.report.window_ms);
+	CHECK(s->u.state.report.window_ms == AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS);
 	CHECK(s->u.state.session_id == 5 && s->u.state.state == AWORKER_IPC_ATT_DETACHED
 	      && s->u.state.cause == AWORKER_IPC_SC_DETACH_REQ && s->u.state.users_unbound == 1);
 	WAIT_FOR(bsc.closed, 5000);

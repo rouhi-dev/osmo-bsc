@@ -1,5 +1,5 @@
 N1: the reference document (Supervisor's reader)
-aworker-canonical-config 2
+aworker-canonical-config 3
 P workers 2
 P worker 0 cs7-instance 0
 P worker 1 cs7-instance 1
@@ -12,7 +12,7 @@ P max-restarts 5 window 300
 P on-worker-failure restart
 P session-echo-interval 2
 P session-echo-misses 3
-P detach-release-timeout-ms none
+P detach-release-timeout-ms 2000
 C 0 0 cs7 instance 0
 C 0 1 point-code 0.23.3
 C 0 1 asp asp-w0 2905 0 m3ua
@@ -43,7 +43,7 @@ N5: what is not part of the document: logging, and a cs7 instance no worker owns
 N6: every difference that is part of the document is found, at its line
   restart-delay 6: line 7, part P (a-worker-pool): ours 'P restart-delay 5', theirs 'P restart-delay 6'
   session-echo-interval 5: line 12, part P (a-worker-pool): ours 'P session-echo-interval 2', theirs 'P session-echo-interval 5'
-  detach-release-timeout-ms 0 (configured, against none): line 14, part P (a-worker-pool): ours 'P detach-release-timeout-ms none', theirs 'P detach-release-timeout-ms 0'
+  detach-release-timeout-ms 0 (against the default 2000): line 14, part P (a-worker-pool): ours 'P detach-release-timeout-ms 2000', theirs 'P detach-release-timeout-ms 0'
   supervisor-socket set: line 5, part P (a-worker-pool): ours 'P supervisor-socket none', theirs 'P supervisor-socket /run/x.sock'
   worker 1's remote-ip: line 28, part C (cs7 configuration of worker 1): ours 'C 1 2 remote-ip 127.0.0.2', theirs 'C 1 2 remote-ip 127.0.0.3'
   worker 0's commands reordered: line 18, part C (cs7 configuration of worker 0): ours 'C 0 2 remote-ip 127.0.0.1', theirs 'C 0 2 local-ip 127.0.0.1'

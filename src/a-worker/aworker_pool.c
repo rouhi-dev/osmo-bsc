@@ -75,6 +75,7 @@ static struct aworker_pool_cfg g_cfg = {
 	.on_failure = AWORKER_FAILURE_RESTART,
 	.session_echo_interval = AWORKER_SESSION_ECHO_INTERVAL_DEFAULT,
 	.session_echo_misses = AWORKER_SESSION_ECHO_MISSES_DEFAULT,
+	.detach_release_timeout_ms = AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS,
 };
 
 static struct aworker_pool *g_pool;
@@ -393,13 +394,6 @@ int aworker_pool_supervisor_read_config(const char *config_file)
 		return main_cfg_refuse(config_file, "'on-worker-failure shutdown' is not allowed for the Supervisor (D-S8):"
 				       " the BSC is a separate process it does not shut down. Use 'on-worker-failure"
 				       " restart'");
-
-	/* D-S9 (SUP 10.4): no default for the detach release window until it is decided from the measurements; with
-	 * sessions it must be configured. */
-	if (g_cfg.supervisor_socket && !g_cfg.detach_release_timeout_set)
-		return main_cfg_refuse(config_file, "'supervisor-socket' needs 'detach-release-timeout-ms <0-600000>': the"
-				       " window a detaching worker waits for the release of its SCCP connections has no"
-				       " default yet (D-S9)");
 
 	g_supervisor = true;
 	return 0;

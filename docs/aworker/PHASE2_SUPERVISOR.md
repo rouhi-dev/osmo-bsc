@@ -16,8 +16,9 @@ document, ATTACH/DETACH of per-session data links, session ECHO, fencing) and th
 SCCP connections within `detach-release-timeout-ms` (D-S9: 2000 ms) before it unbinds (§10, as implemented). **S2-7:**
 osmo-bsc with `mode supervisor` starts no worker; its session client attaches to the Supervisor's workers (§12, as
 implemented), and a BSC crash leaves the workers, their SCTP associations and M3UA state unchanged (real binaries,
-plan §14.10). Where this document describes more than that, it describes the target, not existing code. What exists is
-marked **as implemented** below; plan §12 and §14.5–§14.10 have the record and the verification results.
+plan §14.10). **S2-8:** the full scenario of plan §13.5, session health, fencing, races and recovery times verified
+with the real binaries (plan §14.11). Where this document describes more than that, it describes the target, not existing code. What exists is
+marked **as implemented** below; plan §12 and §14.5–§14.11 have the record and the verification results.
 
 **Run `bsc-aworker` together with osmo-bsc only with `mode supervisor` in `a-worker-pool`.** With the default `mode
 legacy` osmo-bsc starts its own workers, so both programs would start a worker for every cs7 instance and open the
@@ -814,6 +815,13 @@ No per-record session field is added [A].
 * **BSC side:** the BSC also echoes the Supervisor. An unresponsive Supervisor is logged and alarmed only; the data
   links go directly to the workers and keep working. Supervisor death is seen as EOF on the session and, because the
   workers die with it, as EOF on their data links. The BSC marks those workers lost and reconnects with backoff.
+
+**As measured (S2-8, plan §14.11):**
+* **BSC stopped (SIGSTOP):** UNRESPONSIVE after 3.3 s and the miss threshold after 7.3 s. Workers, data links, SCTP
+  associations and ASPs are untouched, and a second BSC is refused busy.
+* **Supervisor stopped:** the BSC alarms after 3.6 s and traffic continues over the data links.
+* **D-S12 confirmed:** no false alarm in any run where no process was stopped (ASan included). Worker ECHO (left
+  column) is still gated (2a-6).
 
 ### 9.3 Fencing
 

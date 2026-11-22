@@ -14,8 +14,9 @@ below). Baseline: `a-worker-pool` at `e54578f2c` (Phase 1).
 > **Status (2026-11-22):** S1, S2-1 and S2-2 are closed and accepted (S2-2 record: §14.5). S2-3 (`bsc-aworker`,
 > §14.6), S2-4 (IPC 2.0, §14.7) and S2-5 (sessions, §14.8) are accepted. S2-6, the detached worker's release of its
 > SCCP connections with D-S9 decided (2 s), is complete (§14.9). S2-7, osmo-bsc's session client (`mode
-> supervisor`), is implemented and verified with the real binaries (§14.10); S2-8 has not started. The executable name
-> is `bsc-aworker` (decision B3).
+> supervisor`), is complete (§14.10). S2-8, the final fault-tolerance validation (§13.5 in three consecutive runs, session
+> health, fencing, races, recovery times), is done with the real binaries and needed no code change (§14.11). The
+> executable name is `bsc-aworker` (decision B3).
 
 ## 0. Approved decisions this plan implements
 
@@ -562,12 +563,14 @@ default is now 60 s; an explicit `startup-timeout` still replaces it. The manual
   §14.9. Local, not pushed.
 * **S2-7** (osmo-bsc session client, `mode supervisor`): stages 1–4 implemented, verified and committed one by one;
   record in §14.10. Local, not pushed.
+* **S2-8** (final fault-tolerance validation): verification only, no code change; record in §14.11. Local, not
+  pushed.
 * **Commits:** `15c749359` "aworker: implement shared config and worker snapshots" (S1, S2-1 and S2-2 steps 1–6),
   `5f4483f0c` "aworker: integrate snapshots with pool workers" (step 7), `b4d890241` "aworker: record the config path
   in inline mode (D-8)" (step 8). The first one combines several subphases, against the "one change per commit" rule of
   §13.1, by the project owner's decision: they share files and dependencies, and a split commit would not build.
   Pushed to `origin` on 2026-11-17 (`e54578f2c..b4d890241`, together with the 2a-1 … 2a-5 commits). The later commits
-  (S2-2 steps 9–10, S2-3, S2-4, S2-5) were pushed on 2026-11-19; S2-6 and S2-7 are local.
+  (S2-2 steps 9–10, S2-3, S2-4, S2-5) were pushed on 2026-11-19; S2-6, S2-7 and S2-8 are local.
 
 ## 13. Revised plan: standalone Supervisor (S1 closed; S2 in progress, see §12 and §14)
 
@@ -977,6 +980,8 @@ not "do not merge".
 
 * §13.5 (16 steps, three consecutive runs) with the clarification D evidence table recorded at steps 5–11, using the
   external harness extended for both binaries.
+* **Status:** done (§14.11): the 16 steps and the "also in every run" items pass in three consecutive runs and under
+  ASan; session health, fencing, races and recovery times verified with the real binaries; D-S12 confirmed.
 
 ### 14.4 Open decisions and deadlines
 
@@ -1173,7 +1178,8 @@ main process is refused by both. Unchanged: P1–P30, T1–T12, `aworker_supervi
   leftover socket removed only after that, absolute paths only (no abstract namespace), directories never created;
   **without `supervisor-socket` there is no socket at all** (bsc-aworker as in S2-3).
 * **CD-1:** the H/P/C canonical document of SUP §4.6, part C syntactic.
-* **D-S12:** `session-echo-interval` 2 s, `session-echo-misses` 3 (initial values; S2-8 confirms them).
+* **D-S12:** `session-echo-interval` 2 s, `session-echo-misses` 3 (initial values; confirmed by the S2-8
+  measurements, §14.11).
 
 | Stage | Content | Commit | Mutations (caught / run) |
 |---|---|---|---|
@@ -1368,4 +1374,174 @@ driver rebuilds, or listed the affected tests.)
 * `real_s27.py` is not part of `make check` (it needs the full Osmocom stack and ports in a network namespace).
 * Defensive paths no test can reach legitimately are not mutation-tested: a WORKER_UP with cs7 entries that differ
   from the configuration (the canonical document already makes them equal), and a stale WORKER_UP.
+
+### 14.11 S2-8 record: final fault-tolerance validation (real binaries)
+
+**What was run.** A new external harness, `real_s28.py` (in `~/dev/osmo-bsc-a-worker-pool-e2e`, beside `run_e2e.py`
+and `real_s27.py`, whose helpers it imports unchanged), drives the real osmo-hlr, osmo-stp (SCTP/M3UA), osmo-mgw, two
+osmo-msc, osmo-bts-virtual, virtphy and mobile, `bsc-aworker` and osmo-bsc in supervisor mode, in the
+network-namespace wrapper. It has three scenarios:
+* `acceptance`: §13.5 steps 1–16 and the "also in every run" items;
+* `health`: session health, fencing, the Supervisor stopped, a restart inside the detach window;
+* `stress`: 20 BSC kill/terminate/fence cycles with descriptor accounting, and races.
+
+Binaries: clean `git archive` builds of `71f199b5c` (normal and ASan). S2-8 changed no code; that commit is the
+code under test.
+
+**Gate results** (evidence: `~/dev/osmo-bsc-a-worker-recheck/s2-8/gate1/`):
+
+| Run | Build | Checks | Sanitizer reports |
+|---|---|---|---|
+| acceptance, three consecutive runs | normal | 117/117, 117/117, 117/117 | — |
+| acceptance | ASan | 117/117 | 0 |
+| health | normal, ASan | 57/57, 57/57 | 0 |
+| stress, 20 cycles | normal, ASan | 43/43, 43/43 | 0 |
+
+**§13.5 as verified** (every run):
+
+| # | Result |
+|---|---|
+| 1 | Supervisor PID recorded; both workers READY (0.07–0.13 s); one process per worker, children of the Supervisor |
+| 2 | SESSION_ACCEPT logged with session id 1; WORKER_UP for both workers in the BSC's log; `show a-worker-pool` lists both READY; osmo-bsc has no child process |
+| 3 | four ASPs ACTIVE at the STP; BSSMAP RESET/RESET ACK on both A links |
+| 4 | location update with authentication; MO+MT SMS |
+| 5 | osmo-bsc SIGKILLed **while an SCCP connection (an SMS) was active**; collected |
+| 6 | same Supervisor PID; CLOSING and CLOSED each logged exactly once (cause EOF) |
+| 7 | same worker PIDs and incarnations; both DETACHED with a counters report; the active connection released by its worker (1 confirmed release), gone at osmo-msc 2.03 s after the kill |
+| 8 | same SCTP associations (socket inode, ports, state ESTABLISHED) and the same ASPs ACTIVE before, after the kill and after the reattach. The STP logs M3UA/SS7/input at debug: it shows no ASP/AS state change and no SCTP event from the kill to the reattach. Positive control: the same detector sees the events of step 15 |
+| 9 | an MT SMS from osmo-msc's VTY pages the detached BSC. The worker's SCCP finds no user for SSN 254 and returns UDTS; osmo-msc logs N-NOTICE 'unequipped user' (1.0 s after the request) and its ran_peer goes to WAIT_RX_RESET |
+| 10 | restart with the same file: SESSION_ACCEPT, session id 2 |
+| 11 | WORKER_UP lines with the incarnations of step 7; same PIDs |
+| 12 | RESET/RESET ACK on both A links; osmo-msc ran_peers READY |
+| 13 | MO+MT SMS |
+| 14 | one worker SIGKILLed: only it is replaced (new PID, incarnation 2, after `restart-delay` 20 s). An SMS over the other worker completed while it was down; the BSC logged the loss and the new WORKER_UP; the other worker kept its PID and incarnation; four ASPs ACTIVE again; SMS |
+| 15 | Supervisor SIGKILLed: both workers gone within 0.05 s, no orphan or zombie; their ASPs down at the STP (0.08 s). osmo-bsc logs the session's loss, keeps running and retries |
+| 16 | a fresh pool (new Supervisor and worker PIDs, incarnations 1, session ids from 1); the BSC reattaches; RESET; SMS |
+| also | a planned BSC restart (SIGTERM): steps 5–13 without GOODBYE (CLOSING cause: the BSC closed it). A planned pool shutdown (operator POOL_SHUTDOWN): exit 0 for the Supervisor and both workers after GOODBYE, no signal needed; osmo-bsc keeps running and is stopped with exit 0. The connection and the SMS active at the crash are lost: the SMS was never delivered (documented exclusion, now shown) |
+
+**Session health and races** (health and stress scenarios, real processes):
+* **H1, BSC stopped (SIGSTOP):** UNRESPONSIVE after 3.3 s, threshold (3 misses) logged after 7.3 s. Workers, data
+  links, SCTP associations and ASPs untouched; no worker lost, no detach, no CLOSING.
+* **H2, a second osmo-bsc with the same canonical document:** refused busy and keeps trying; never admitted while the
+  session is UNRESPONSIVE.
+* **H3, SIGCONT:** ACTIVE again on the next ECHO answer; BSSMAP stayed CONNECTED; SMS works. The second BSC stops with
+  exit 0, never admitted.
+* **H4, operator `fence-session` of a stopped BSC:** killed through its pidfd. CLOSED 2.0 s after the fence (the detach
+  window); the same workers; the next BSC is admitted (session 2) with the same SCTP associations; SMS.
+* **H5, the Supervisor stopped (SIGSTOP):** the BSC logs unanswered ECHOs after 3.6 s (alarm only). An SMS round trip
+  and BSSMAP keep working over the data links. After SIGCONT the BSC logs the Supervisor answering again; the session
+  is unchanged.
+* **H6, osmo-bsc killed and restarted at once:** refused busy while the old session is closing, admitted after 3.1 s
+  (2 s detach window plus the 1 s retry step).
+* **S1, 20 cycles (SIGKILL, SIGTERM, SIGSTOP plus fence, in turn):** every reattach reached BSSMAP CONNECTED with the
+  same worker PIDs, incarnations and SCTP associations. Descriptors were unchanged: the Supervisor 14, each worker 8.
+  CLOSING was entered exactly 20 times for 20 sessions. No transport event in the STP log.
+* **S2, a worker killed while no BSC is attached:** its replacement (incarnation 2) starts detached and attaches to
+  the next session; the other worker is untouched.
+* **S3, a worker killed right after SESSION_ACCEPT:** the replacement attaches to that session; BSSMAP CONNECTED.
+* **S4, osmo-bsc killed right after SESSION_ACCEPT, during the attach:** the session closes; the same workers, READY and
+  detached; the next BSC attaches.
+* **S5, the Supervisor killed while no BSC runs; osmo-bsc started first:** the BSC retries. The new Supervisor takes
+  the lock, replaces the stale socket, and the waiting BSC attaches within 4.1 s.
+* **D-S12, false alarms:** no UNRESPONSIVE and no unanswered ECHO on either side in any acceptance run (four runs,
+  ASan included), where no process was stopped.
+
+**Recovery and timing measurements** (seconds; normal build, median and range over the gate runs; ASan within 10 %
+except where noted). From log timestamps where both ends are logged, otherwise polled every 50 ms:
+
+| Measurement | Median (range) | What dominates it |
+|---|---|---|
+| Supervisor start → workers READY | 0.08 (0.07–0.08); ASan 0.13 | process start, IPC handshake |
+| Supervisor start → worker ASPs ACTIVE at the STP | 2.05 (2.03–2.06) | SCTP/M3UA bring-up |
+| osmo-bsc start → session ACTIVE | 0.10 (0.08–0.13) | — |
+| osmo-bsc start → BSSMAP CONNECTED on both links | 0.16 (0.11–2.0; 2.0 when a worker was replaced during the attach) | RESET round trip |
+| BSC SIGKILL → session CLOSING | 0.002 | EOF |
+| BSC SIGKILL → CLOSED, detach reports | 2.00 (2.00–2.00) | D-S9 window, 2000 ms |
+| BSC SIGKILL → active connection gone at osmo-msc | 2.03 | RLSD within the window |
+| BSC SIGTERM → CLOSING / CLOSED | 0.20 / 2.20 | osmo-bsc's shutdown; D-S9 window |
+| BSC killed, restarted at once → BSSMAP CONNECTED | 3.10 (3.08–3.17), 7 cycles | 2 s window plus the 1 s retry step |
+| BSC terminated, restarted at once → BSSMAP CONNECTED | 4.01 (3.95–4.06) | as above plus the shutdown |
+| BSC stopped, fenced, restarted → BSSMAP CONNECTED | 7.06 (7.04–7.14) | includes waiting for UNRESPONSIVE (3.3 s) |
+| BSC stopped → UNRESPONSIVE / threshold | 3.34 / 7.35 | interval 2 s: first miss at the second tick |
+| fence → CLOSED | 2.01 | D-S9 window |
+| worker SIGKILL → replacement attached / BSSMAP | 20.10 / 22.09 | `restart-delay 20` of the test configuration |
+| Supervisor SIGKILL → workers gone / ASPs down | 0.05 / 0.08 | PDEATHSIG and control-link EOF |
+| Supervisor dead → BSC reattached to a new one | 3.16 (3.16–3.19) | the harness starts it 1 s later; then the BSC's backoff |
+| UDT to a detached BSC → N-NOTICE at osmo-msc | 1.00 | — |
+| SMS MO+MT round trip | 8.4 (6.8–19.6) | the virtual radio and osmo-msc's SMS retries; the same range in the legacy E2E runs |
+| BSC restart → phone in normal service | 2.1–51 | the restarted osmo-bts and the phone's cell reselection |
+
+All times are on loopback in one host. The last two rows measure the virtual radio, not the A-worker path.
+
+**Fault-injection mutations** (real binaries, `real_s28.py` scenarios; sources restored and hashes verified):
+
+| ID | Mutation | Scenario | Result |
+|---|---|---|---|
+| F1 | the Supervisor never marks a session UNRESPONSIVE | health | caught |
+| F2 | admission while UNRESPONSIVE (both guards: session state and attached workers) | health | caught |
+| F3 | fencing sends no signal | health | caught (FENCE_FAILED after 3 s) |
+| F4 | the BSC treats busy as fatal | health | caught |
+| F5 | the BSC never echoes the Supervisor | health | caught |
+| F6 | a worker exits on data-link EOF instead of detaching | stress | caught |
+| F7 | the BSC never retries | stress | caught |
+| F8 | CLOSING's once-only guard removed | stress; also `aworker_session` | survived both: equivalent (below) |
+| F9 | CLOSING sends no DETACH | acceptance | survived: covered by data-link EOF (below) |
+| F10 | the detaching worker issues no SCCP release | acceptance | caught |
+| F11 | workers without PDEATHSIG | acceptance | survived: covered by control-link EOF (below) |
+
+* **F8:** every caller of the entry action is already exclusive. The entry action frees the session connection and
+  clears `g_s.conn`, so no later message, EOF or close callback reaches it again. The fencing caller is limited to
+  FENCING, and the shutdown caller checks `session_live()`. The guard is defence in depth that no input can reach.
+* **F9 and F11:** these are the designed second mechanisms of SUP §8.3a and §13. Data-link EOF detaches the workers
+  without DETACH; S2-5 tested the converse with the DETACH-delay hook. Control-link EOF ends the workers without
+  PDEATHSIG.
+
+**Classification**
+
+*Verified with the real binaries (S2-7, S2-8):*
+* **BSC crash, kill or stop:** worker PIDs, incarnations, SCTP associations and M3UA ASP state preserved; no transport
+  event at the STP.
+* **SCCP release:** active connections are released by the worker within the D-S9 window, as seen at the real
+  osmo-msc. N-NOTICE then WAIT_RX_RESET for paging while detached, RESET recovery after the reattach.
+* **Single worker failure:** isolated, replaced, reattached; traffic continues over the other worker.
+* **Supervisor crash:** workers gone, ASPs down; the BSC keeps running and reattaches to a fresh pool.
+* **Session health:** UNRESPONSIVE detection and recovery; a second BSC never admitted while a session is live.
+* **Fencing:** works through the pidfd.
+* **The Supervisor unresponsive:** traffic continues over the data links.
+* **Races:** a restart inside the detach window, a worker or the BSC killed during an attach, a worker replaced while
+  no session exists, the BSC waiting for a Supervisor with a stale socket.
+* **Endurance:** no descriptor growth over 20 cycles; CLOSING exactly once per session.
+* **Shutdowns:** planned BSC stop and planned pool shutdown; D-S12 has no false alarms.
+* **Legacy mode:** unchanged (S2-7 final verification of `71f199b5c`; repeated on the S2-8 commit, see "Final
+  verification" below).
+
+*Covered only by unit or scripted-process tests:*
+* **Session refusals:** stale session id or incarnation and the boot-nonce assertion (`aworker_session`, `aworker_ipc`).
+  The boot nonce is not visible outside; step 16 shows the BSC accepting a new pool's links.
+* **Fencing failures:** FENCE_FAILED with a process that does not die, and fencing without a pidfd (test hooks).
+* **Unauthorized peers (N5):** a different uid, by test hook.
+* **osmo-bsc's reject handling:** exit 1 on config-mismatch, version and bad-document (`aworker_client` C8 with the
+  session client from `libaworker`).
+* **EOF and DETACH separation:** EOF observed independently of DETACH (S2-5, DETACH-delay hook).
+* **S2-6 detach details:** release counting per connection state, the window bound, and CONN_PEND_OUT (M3UA test peer
+  over TCP).
+
+*Unverified (stated, not assumed):*
+* **Worker ECHO (2a-6):** gated; so "worker ECHO loss affects only that worker" is not implemented or tested. Worker
+  loss is detected by process exit and control-link EOF only; a hung but living worker is not detected.
+* **AS-PENDING at detach (S2-6 T2):** not reproduced.
+* **Vendor MSCs:** handling of UDTS/CREF not shown (D6); only osmo-msc was used.
+* **Production network conditions:** no measurements over real SCTP paths with WAN delay or loss, under traffic load,
+  or with more than two workers.
+* **Measurement resolution:** UNRESPONSIVE recovery is bounded by the ECHO interval; the measured 0.0 s is the next
+  ECHO answer arriving within the same millisecond as the log line.
+
+*Known limitations and outside scope:*
+* **No continuity (SUP §1):** subscriber, SCCP connection and call continuity across a BSC crash are not provided.
+  S2-8 shows the in-progress SMS lost. Voice calls were not exercised at all, so no claim about calls is made.
+* **Supervisor crash:** continuity is out of scope (§13). A Supervisor crash takes the workers and their ASPs down; the
+  BSC recovers with a fresh pool.
+* **osmo-bts:** ends itself when its BSC goes away; the harness restarts it, as a deployment's process manager would.
+* **Not in `make check`:** `real_s28.py` needs the whole Osmocom stack and the network namespace.
+* **No DevOps work** (systemd, deployment, CI) was done or is implied (SUP §15).
 

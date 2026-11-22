@@ -1,0 +1,58 @@
+Worker with a 500 ms window
+A1: 5 ACTIVE connections, the peer answers every RLSD with RLC
+  peer saw: RLSD RLSD RLSD RLSD RLSD
+  A1: report: confirmed 5, unconfirmed 0, not issued 0, transport down 0, pending CC 0, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  each release requested and on the wire once, before anything the unbind causes; all confirmed
+  RA after A1: USER_BIND ok, a new connection confirmed
+A2: 3 ACTIVE connections, the peer withholds RLC
+  peer saw: RLSD RLSD RLSD
+  A2: report: confirmed 0, unconfirmed 3, not issued 0, transport down 0, pending CC 0, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  after the unbind (1.5 s, T(rel) 10 s not reached): no more RLSD
+  RA after A2: USER_BIND ok, a new connection confirmed
+A3: 2 ACTIVE connections, the peer answers 800 ms late (window 500 ms)
+  A3: report: confirmed 0, unconfirmed 2, not issued 0, transport down 0, pending CC 0, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  the late RLCs reach unknown references: the worker answers (nothing)
+  RA after A3: USER_BIND ok, a new connection confirmed
+A4: the MSC's connection, accepted by the BSC (CC), is released like the BSC's own
+  peer saw: RLSD
+  A4: report: confirmed 1, unconfirmed 0, not issued 0, transport down 0, pending CC 0, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  RA after A4: USER_BIND ok, a new connection confirmed
+P1: the BSC's CR not yet confirmed (the peer withholds CC)
+  peer saw at the detach: (nothing)
+  P1: report: confirmed 0, unconfirmed 0, not issued 0, transport down 0, pending CC 1, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  a CC after the unbind: the worker answers ERR
+  RA after P1: USER_BIND ok, a new connection confirmed
+P2: the MSC's CR delivered to the BSC, not answered
+  peer saw: CREF
+  P2: report: confirmed 0, unconfirmed 0, not issued 0, transport down 0, pending CC 0, incoming refused 1, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  RA after P2: USER_BIND ok, a new connection confirmed
+W1: CR not confirmed and already released by the BSC (WAIT_CONN_CONF)
+  peer saw at the detach: (nothing)
+  W1: report: confirmed 0, unconfirmed 0, not issued 0, transport down 0, pending CC 1, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  RA after W1: USER_BIND ok, a new connection confirmed
+D1: a release already in progress (the BSC's RLSD, RLC withheld): no second RLSD
+  peer saw: RLSD
+  D1 (no answer): report: confirmed 0, unconfirmed 1, not issued 0, transport down 0, pending CC 0, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  RA after D1: USER_BIND ok, a new connection confirmed
+  peer saw: RLSD
+  D1 (answered in the window): report: confirmed 1, unconfirmed 0, not issued 0, transport down 0, pending CC 0, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  RA after D1: USER_BIND ok, a new connection confirmed
+U2: during the window: the MSC's CR, SST and UDT
+  answered during the window: CREF UDT(SCMG 1)
+  U2: report: confirmed 0, unconfirmed 0, not issued 0, transport down 0, pending CC 0, incoming refused 0, new refused 1, connectionless dropped 1, users unbound 1, window 500 ms
+U1: after the unbind: UDT, CR and SST to SSN 254; no SSP at the unbind
+  answered: UDTS CREF
+  RA after U1/U2: USER_BIND ok, a new connection confirmed
+T1: the transport is down at the detach
+  T1: report: confirmed 0, unconfirmed 0, not issued 0, transport down 1, pending CC 0, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 500 ms
+  the ASP comes back by itself: yes
+  RA after T1: USER_BIND ok, a new connection confirmed
+E1: window 0: the releases are requested, then the users are unbound at once
+  peer saw: RLSD RLSD RLSD
+  E1: releases requested 3, confirmed + unconfirmed 3, the report at once
+  RA after E1: USER_BIND ok, a new connection confirmed
+R1: window 2.5 s longer than T(rel) 1 s (sccp-timer rel 1), RLC withheld
+  RLSDs during the window: repeated (T(rel), T(repeat_rel)); after the unbind: 0
+  R1: report: confirmed 0, unconfirmed 1, not issued 0, transport down 0, pending CC 0, incoming refused 0, new refused 0, connectionless dropped 0, users unbound 1, window 2500 ms
+  RA after R1: USER_BIND ok, a new connection confirmed
+PASSED

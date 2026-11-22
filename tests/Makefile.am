@@ -13,6 +13,7 @@ SUBDIRS = \
 	aworker_logfile \
 	aworker_canon \
 	aworker_session \
+	aworker_detach \
 	bsc \
 	codec_pref \
 	gsm0408 \

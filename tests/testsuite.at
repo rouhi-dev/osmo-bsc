@@ -97,6 +97,12 @@ cat $abs_srcdir/aworker_session/aworker_session_test.ok > expout
 AT_CHECK([$abs_top_builddir/tests/aworker_session/aworker_session_test $abs_top_builddir/src/a-worker/bsc-aworker], [], [expout], [ignore])
 AT_CLEANUP
 
+AT_SETUP([aworker_detach])
+AT_KEYWORDS([aworker_detach])
+cat $abs_srcdir/aworker_detach/aworker_detach_test.ok > expout
+AT_CHECK([$abs_top_builddir/tests/aworker_detach/aworker_detach_test $abs_top_builddir/src/a-worker/bsc-aworker], [], [expout], [ignore])
+AT_CLEANUP
+
 AT_SETUP([aworker_worker])
 AT_KEYWORDS([aworker_worker])
 cat $abs_srcdir/aworker_worker/aworker_worker_test.ok > expout

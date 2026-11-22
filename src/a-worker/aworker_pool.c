@@ -124,6 +124,12 @@ const char *aworker_fail_reason_name(enum aworker_fail_reason reason)
 	return get_value_string(fail_reason_names, reason);
 }
 
+const struct value_string aworker_pool_mode_names[] = {
+	{ AWORKER_MODE_LEGACY, "legacy" },
+	{ AWORKER_MODE_SUPERVISOR, "supervisor" },
+	{ 0, NULL }
+};
+
 const struct value_string aworker_failure_policy_names[] = {
 	{ AWORKER_FAILURE_RESTART, "restart" },
 	{ AWORKER_FAILURE_SHUTDOWN, "shutdown" },
@@ -335,6 +341,40 @@ char *aworker_pool_canon_document(void *ctx, size_t *len, char *why, size_t why_
 	return aworker_canon_build(ctx, &g_cfg, g_main.model, len, why, why_len);
 }
 
+bool aworker_pool_client_mode(void)
+{
+	return g_cfg.num_workers > 0 && g_cfg.mode == AWORKER_MODE_SUPERVISOR;
+}
+
+int aworker_pool_client_check(void)
+{
+	const char *f = g_main.path ? g_main.path : "osmo-bsc.cfg";
+	unsigned int i;
+	int rc = 0;
+
+	if (!aworker_pool_client_mode())
+		return 0;	/* legacy mode, or no pool: nothing of supervisor mode applies */
+	for (i = 0; i < g_cfg.num_workers && i < AWORKER_POOL_MAX_WORKERS; i++) {
+		if (g_cfg.cfg_file[i] || !g_cfg.has_cs7_instance[i]) {
+			main_cfg_refuse(f, "'mode supervisor' needs the inline form for every worker ('worker <N> cs7-instance"
+					" <X>'): the Supervisor starts the workers from this file");
+			rc = -EINVAL;
+			break;
+		}
+	}
+	if (!g_cfg.supervisor_socket) {
+		main_cfg_refuse(f, "'mode supervisor' needs 'supervisor-socket PATH': the socket of the bsc-aworker"
+				" Supervisor to attach to");
+		rc = -EINVAL;
+	}
+	if (g_cfg.on_failure == AWORKER_FAILURE_SHUTDOWN) {
+		main_cfg_refuse(f, "'on-worker-failure shutdown' is not allowed with 'mode supervisor' (D-S8): a worker"
+				" failure is handled by the Supervisor and affects only that worker");
+		rc = -EINVAL;
+	}
+	return rc;
+}
+
 bool aworker_pool_supervisor_mode(void)
 {
 	return g_supervisor;
@@ -394,6 +434,10 @@ int aworker_pool_supervisor_read_config(const char *config_file)
 		return main_cfg_refuse(config_file, "'on-worker-failure shutdown' is not allowed for the Supervisor (D-S8):"
 				       " the BSC is a separate process it does not shut down. Use 'on-worker-failure"
 				       " restart'");
+
+	if (g_cfg.mode != AWORKER_MODE_SUPERVISOR)
+		LOGPAW(LOGL_NOTICE, "%s: 'a-worker-pool' does not say 'mode supervisor': a BSC started with this file runs"
+		       " workers of its own (legacy mode) and does not attach to this Supervisor\n", config_file);
 
 	g_supervisor = true;
 	return 0;

@@ -121,6 +121,7 @@ char *aworker_canon_build(void *ctx, const struct aworker_pool_cfg *cfg, const s
 	add(&d, "%s %u\n", AWORKER_CANON_HEADER, AWORKER_CANON_VERSION);
 
 	/* P: effective values, defaults explicit, fixed order. */
+	add(&d, "P mode %s\n", get_value_string(aworker_pool_mode_names, cfg->mode));
 	add(&d, "P workers %u\n", cfg->num_workers);
 	for (i = 0; i < cfg->num_workers && i < AWORKER_POOL_MAX_WORKERS; i++) {
 		if (cfg->cfg_file[i] || !cfg->has_cs7_instance[i]) {

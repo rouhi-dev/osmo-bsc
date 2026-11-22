@@ -25,11 +25,12 @@
  * by this code in both processes, from what each of them parsed; raw files are never compared. Text, one line per
  * item, each ending in '\n'; three parts (CD-1, as proposed in PHASE2_SUPERVISOR.md §4.6 and approved for S2-5):
  *
- *   H  "aworker-canonical-config 3"
+ *   H  "aworker-canonical-config 4"
  *      The representation version. ANY change to what this file writes -- a key added, an order or a format changed --
  *      changes it; a different H is a configuration mismatch of its own.
  *   P  "P <key> <value...>", the EFFECTIVE pool definition: every Supervisor- and worker-relevant 'a-worker-pool' value
  *      after parsing, defaults written out, in this fixed order:
+ *        mode legacy|supervisor                    (since version 4, S2-7)
  *        workers N
  *        worker I cs7-instance X            (one per worker, ascending I)
  *        supervisor-socket PATH | none
@@ -60,7 +61,7 @@
 struct aworker_pool_cfg;
 struct aworker_cfg_model;
 
-#define AWORKER_CANON_VERSION	3
+#define AWORKER_CANON_VERSION	4
 #define AWORKER_CANON_HEADER	"aworker-canonical-config"
 /*! Largest document either side builds or accepts (SESSION_OPEN passes it in a sealed memfd). */
 #define AWORKER_CANON_MAX	(512 * 1024)

@@ -315,6 +315,19 @@ int main(int argc, char **argv)
 		    " detach-release-timeout-ms 500\n");
 	c_case("supervisor-socket with detach-release-timeout-ms", t, 0, NULL);
 	talloc_free(t);
+	/* S2-7: 'mode supervisor' is what osmo-bsc reads; the Supervisor accepts it (and notes its absence) */
+	t = variant(" worker 1 cs7-instance 1\n", " worker 1 cs7-instance 1\n mode supervisor\n supervisor-socket /run/x/s.sock\n");
+	c_case("mode supervisor", t, 0, NULL);
+	{
+		char e[300];
+		path_of(e, sizeof(e), "stderr.txt");
+		CHECK(!strstr(slurp(e), "does not say 'mode supervisor'"));
+	}
+	talloc_free(t);
+	t = variant(" worker 1 cs7-instance 1\n", " worker 1 cs7-instance 1\n mode legacy\n");
+	c_case("mode legacy: accepted, with a note that osmo-bsc would run its own workers", t, 0,
+	       "does not say 'mode supervisor'");
+	talloc_free(t);
 
 	if (!failures) {
 		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);

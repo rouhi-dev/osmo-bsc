@@ -103,6 +103,13 @@ enum aworker_failure_policy {
 	AWORKER_FAILURE_SHUTDOWN,
 };
 
+/*! Who runs the pool's workers (S2-7). */
+enum aworker_pool_mode {
+	AWORKER_MODE_LEGACY = 0,	/*!< osmo-bsc starts and supervises its own workers (as before; the default) */
+	AWORKER_MODE_SUPERVISOR,	/*!< bsc-aworker runs them; osmo-bsc attaches to them over 'supervisor-socket' */
+};
+extern const struct value_string aworker_pool_mode_names[];
+
 enum aworker_state {
 	AWORKER_ST_STOPPED,	/*!< not running (before the first start, or after a fatal failure) */
 	AWORKER_ST_STARTING,	/*!< process started, IPC handshake and/or CS7_INFO still pending */
@@ -125,6 +132,12 @@ enum aworker_fail_reason {
 };
 const char *aworker_fail_reason_name(enum aworker_fail_reason reason);
 const char *aworker_state_name(enum aworker_state state);
+/*! osmo-bsc in supervisor mode (S2-7): a pool is configured with 'mode supervisor'. */
+bool aworker_pool_client_mode(void);
+/*! osmo-bsc, supervisor mode: the rules of that mode for the configuration it loaded -- the inline form for every
+ * worker, a 'supervisor-socket', 'on-worker-failure restart'. Every problem is printed on stderr and logged.
+ * \returns 0 (also when not in supervisor mode: then nothing applies), or -EINVAL. */
+int aworker_pool_client_check(void);
 
 /*! A read-only snapshot of one worker, for status reporting and tests. */
 struct aworker_pool_worker_info {
@@ -163,6 +176,7 @@ struct aworker_pool_cfg {
 	unsigned int max_restarts;	/*!< the max_restarts-th restart within restart_window makes the worker FAILED */
 	unsigned int restart_window;	/*!< seconds */
 	enum aworker_failure_policy on_failure;
+	enum aworker_pool_mode mode;
 	/*! The Supervisor's session socket (absolute path; N5), or NULL: no socket, no sessions (bsc-aworker as in
 	 * S2-3). osmo-bsc parses it as part of the shared section; it does not use it yet (supervisor mode: S2-7). */
 	char *supervisor_socket;

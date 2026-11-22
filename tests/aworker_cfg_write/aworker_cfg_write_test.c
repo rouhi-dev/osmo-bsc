@@ -444,6 +444,51 @@ static void case_release_window(void)
 	pool_section("elsewhere.cfg", "detach-release-timeout-ms removed again");
 }
 
+/* S2-7: osmo-bsc's rules for 'mode supervisor' (aworker_pool_client_check()). */
+static void client_check_case(const char *what, const char *pool, int expect)
+{
+	char text[1024];
+	int rc;
+
+	snprintf(text, sizeof(text), "log stderr\n logging level set-all notice\ncs7 instance 0\n point-code 0.23.3\n"
+		 "a-worker-pool\n%s", pool);
+	rc = aworker_pool_read_config(put("client.cfg", text));
+	printf("  %s: read %d, client mode %s, client check %s\n", what, rc, aworker_pool_client_mode() ? "yes" : "no",
+	       aworker_pool_client_check() == 0 ? "ok" : "refused");
+	CHECK((aworker_pool_client_check() == 0 ? 0 : 1) == expect);
+}
+
+static void case_client_no_socket(void)
+{
+	client_check_case("mode supervisor without supervisor-socket",
+			  " mode supervisor\n workers 1\n worker 0 cs7-instance 0\n", 1);
+}
+
+static void case_client_file_form(void)
+{
+	client_check_case("mode supervisor with the file form",
+			  " mode supervisor\n supervisor-socket /run/x.sock\n workers 1\n"
+			  " worker 0 config-file /nonexistent/w0.cfg\n", 1);
+}
+
+static void case_client_shutdown(void)
+{
+	client_check_case("mode supervisor with on-worker-failure shutdown",
+			  " mode supervisor\n supervisor-socket /run/x.sock\n workers 1\n worker 0 cs7-instance 0\n"
+			  " on-worker-failure shutdown\n", 1);
+}
+
+static void case_client_ok(void)
+{
+	client_check_case("mode supervisor, inline, with a socket",
+			  " mode supervisor\n supervisor-socket /run/x.sock\n workers 1\n worker 0 cs7-instance 0\n", 0);
+}
+
+static void case_client_legacy(void)
+{
+	client_check_case("mode legacy (the default)", " workers 1\n worker 0 cs7-instance 0\n", 0);
+}
+
 static void case_release_window_0(void)
 {
 	unlink(path_of("main.cfg.sav"));
@@ -453,7 +498,8 @@ static void case_release_window_0(void)
 			   "log stderr\n"
 			   " logging level set-all notice\n"
 			   "a-worker-pool\n"
-			   " detach-release-timeout-ms 0\n"), "the release window 0");
+			   " mode supervisor\n"
+			   " detach-release-timeout-ms 0\n"), "the release window 0 (and mode supervisor)");
 	pool_section("elsewhere.cfg", "detach-release-timeout-ms 0 (configured)");
 }
 
@@ -486,6 +532,11 @@ int main(int argc, char **argv)
 	in_child("only supervisor-socket: the section is written", case_socket_only);
 	in_child("detach-release-timeout-ms: not written after 'no'", case_release_window);
 	in_child("detach-release-timeout-ms 0: written (configured)", case_release_window_0);
+	in_child("mode supervisor: no socket", case_client_no_socket);
+	in_child("mode supervisor: file form", case_client_file_form);
+	in_child("mode supervisor: on-worker-failure shutdown", case_client_shutdown);
+	in_child("mode supervisor: accepted", case_client_ok);
+	in_child("mode legacy: not client mode", case_client_legacy);
 
 	if (!failures) {
 		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);

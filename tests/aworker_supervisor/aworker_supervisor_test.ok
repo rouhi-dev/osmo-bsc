@@ -38,4 +38,9 @@ C: the Supervisor's configuration (aworker_pool_supervisor_read_config())
     result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
   supervisor-socket with detach-release-timeout-ms:
     result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
+  mode supervisor:
+    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
+  mode legacy: accepted, with a note that osmo-bsc would run its own workers:
+    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
+    says: does not say 'mode supervisor'
 PASSED

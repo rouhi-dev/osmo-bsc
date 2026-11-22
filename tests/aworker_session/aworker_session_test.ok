@@ -28,7 +28,7 @@ X4: a second BSC is busy; other refusals
   version 2: version (session protocol version 2 asked for; this Supervisor speaks 1)
   document not sealed: bad-document (the document is not a memfd with all four seals)
   document length: bad-document (the length differs)
-  another configuration: config-mismatch (line 7, part P (a-worker-pool): ours 'P restart-delay 1', theirs 'P restart-delay 2')
+  another configuration: config-mismatch (line 8, part P (a-worker-pool): ours 'P restart-delay 1', theirs 'P restart-delay 2')
 X5: the operator cannot open a session on its connection; unknown operations close it
   SESSION_OPEN after OP_REQUEST: connection closed
   operation 9: connection closed by the Supervisor

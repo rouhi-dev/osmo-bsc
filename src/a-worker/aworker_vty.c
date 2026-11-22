@@ -320,6 +320,18 @@ DEFUN_ATTR(cfg_aworker_no_detach_release_timeout, cfg_aworker_no_detach_release_
 	return CMD_SUCCESS;
 }
 
+DEFUN_ATTR(cfg_aworker_mode, cfg_aworker_mode_cmd,
+	   "mode (legacy|supervisor)",
+	   "Who runs the workers of this pool\n"
+	   "osmo-bsc starts and supervises them itself (the default)\n"
+	   "The bsc-aworker Supervisor runs them; osmo-bsc attaches to them over 'supervisor-socket' and starts none\n",
+	   CMD_ATTR_IMMEDIATE)
+{
+	aworker_pool_cfg()->mode = get_string_value(aworker_pool_mode_names, argv[0]);
+	AWORKER_RESTART_NOTE(vty);
+	return CMD_SUCCESS;
+}
+
 int aworker_pool_vty_config_is_consistent(struct vty *vty)
 {
 	const char *refusal = aworker_pool_config_write_refusal();
@@ -342,6 +354,7 @@ static int config_write_aworker_pool(struct vty *vty)
 		   || cfg->max_restarts != AWORKER_MAX_RESTARTS_DEFAULT
 		   || cfg->restart_window != AWORKER_RESTART_WINDOW_DEFAULT
 		   || cfg->on_failure != AWORKER_FAILURE_RESTART
+		   || cfg->mode != AWORKER_MODE_LEGACY
 		   || cfg->supervisor_socket
 		   || cfg->session_echo_interval != AWORKER_SESSION_ECHO_INTERVAL_DEFAULT
 		   || cfg->session_echo_misses != AWORKER_SESSION_ECHO_MISSES_DEFAULT
@@ -355,6 +368,8 @@ static int config_write_aworker_pool(struct vty *vty)
 		return CMD_SUCCESS;
 
 	vty_out(vty, "a-worker-pool%s", VTY_NEWLINE);
+	if (cfg->mode != AWORKER_MODE_LEGACY)
+		vty_out(vty, " mode %s%s", get_value_string(aworker_pool_mode_names, cfg->mode), VTY_NEWLINE);
 	vty_out(vty, " workers %u%s", cfg->num_workers, VTY_NEWLINE);
 	for (i = 0; i < AWORKER_POOL_MAX_WORKERS; i++) {
 		if (cfg->cfg_file[i])
@@ -428,6 +443,7 @@ void aworker_pool_vty_init(void *ctx)
 
 	install_element(CONFIG_NODE, &cfg_aworker_pool_cmd);
 	install_node(&aworker_pool_node, config_write_aworker_pool);
+	install_element(AWORKER_POOL_NODE, &cfg_aworker_mode_cmd);
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_workers_cmd);
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_cfg_file_cmd);
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_no_cfg_file_cmd);

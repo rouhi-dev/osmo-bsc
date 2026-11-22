@@ -38,6 +38,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -151,8 +152,8 @@ struct rxm {
 	uint8_t scmg;			/* UDT/UDTS to SSN 1: the SCMG message type (1 SSA, 2 SSP, 3 SST); 0 otherwise */
 };
 
-#define MAX_RX 1024
-#define MAX_DELAYED 64
+#define MAX_RX 4096
+#define MAX_DELAYED 512
 
 static struct {
 	int lfd;
@@ -349,11 +350,13 @@ static uint8_t addr_ssn(const uint8_t *p, size_t avail)
 
 static void peer_rx_sccp(const uint8_t *p, size_t len)
 {
+	static struct rxm overflow;
 	struct rxm *r;
 
-	if (!len || P.n_rx >= MAX_RX)
+	if (!len)
 		return;
-	r = &P.rx[P.n_rx++];
+	/* A full log only stops the recording, never the answers. */
+	r = P.n_rx < MAX_RX ? &P.rx[P.n_rx++] : &overflow;
 	memset(r, 0, sizeof(*r));
 	now(&r->t);
 	r->type = p[0];
@@ -541,6 +544,12 @@ static int peer_listen_cb(struct osmo_fd *ofd, unsigned int what)
 		return 0;
 	}
 	P.len = 0;
+	{
+		/* Answer without Nagle's algorithm: otherwise a burst of RLCs waits for the worker's delayed ACK
+		 * (about 40 ms), which is an artefact of this test's M3UA-over-TCP, not of the worker. */
+		int one = 1;
+		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	}
 	osmo_fd_setup(&P.cofd, fd, OSMO_FD_READ, peer_conn_cb, NULL, 0);
 	osmo_fd_register(&P.cofd);
 	return 0;
@@ -952,6 +961,8 @@ static void case_a1(struct worker *w, unsigned int n, const char *label, bool pr
 	long ms;
 
 	CHECK(attach(w));
+	if (!print)
+		P.n_rx = 0;	/* measurement series: a fresh log per detach */
 	CHECK(open_active(w, n) == n);
 	P.auto_rlc = true;
 	from = P.n_rx;
@@ -1234,8 +1245,16 @@ static void measure_a1(unsigned int rounds)
 	for (d = 0; d < ARRAY_SIZE(delays); d++) {
 		P.rlc_delay_ms = delays[d];
 		for (r = 0; r < rounds; r++) {
-			snprintf(label, sizeof(label), "M-A1-rtt%u", delays[d]);
+			snprintf(label, sizeof(label), "M-A1-n20-rtt%u", delays[d]);
 			case_a1(&w, 20, label, false);
+		}
+	}
+	/* heavier load: 200 connections released at once */
+	for (d = 0; d < ARRAY_SIZE(delays); d += 3) {
+		P.rlc_delay_ms = delays[d];
+		for (r = 0; r < 3; r++) {
+			snprintf(label, sizeof(label), "M-A1-n200-rtt%u", delays[d]);
+			case_a1(&w, 200, label, false);
 		}
 	}
 	P.rlc_delay_ms = 0;

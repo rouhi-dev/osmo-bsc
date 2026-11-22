@@ -11,10 +11,10 @@ below). Baseline: `a-worker-pool` at `e54578f2c` (Phase 1).
 > S1 is closed and accepted (uncommitted on `fa01448ea`). The S2-0 review (§14) records the approved decisions, the
 > implementation subphases S2-1 … S2-8 and their mapping to the phases of §13.
 >
-> **Status (2026-11-19):** S1, S2-1 and S2-2 are closed and accepted (S2-2 record: §14.5). S2-3, the standalone
-> Supervisor `bsc-aworker` (§14.6), and S2-4, IPC protocol 2.0 with descriptor passing (§14.7), are accepted. S2-5,
-> sessions, the control/data split, fencing and the operator channel, is implemented and verified (§14.8); S2-6 … S2-8
-> have not started. The executable name is `bsc-aworker` (decision B3).
+> **Status (2026-11-22):** S1, S2-1 and S2-2 are closed and accepted (S2-2 record: §14.5). S2-3 (`bsc-aworker`,
+> §14.6), S2-4 (IPC 2.0, §14.7) and S2-5 (sessions, §14.8) are accepted. S2-6, the detached worker's release of its
+> SCCP connections with D-S9 decided (2 s), is implemented and verified (§14.9); S2-7 and S2-8 have not started. The
+> executable name is `bsc-aworker` (decision B3).
 
 ## 0. Approved decisions this plan implements
 
@@ -556,13 +556,15 @@ default is now 60 s; an explicit `startup-timeout` still replaces it. The manual
 * **S2-4** (IPC 2.0 and descriptor passing): stages 1–4 implemented, verified and committed one by one; record in
   §14.7.
 * **S2-5** (sessions, control/data split, fencing, operator channel): stages 1–6 implemented, verified and committed
-  one by one; record in §14.8.
+  one by one; record in §14.8. Pushed to `origin` on 2026-11-19 (`b4d890241..5402e1d8a`).
+* **S2-6** (detached-worker release, D-S9): stages 1–6 implemented, verified and committed one by one; record in
+  §14.9. Local, not pushed.
 * **Commits:** `15c749359` "aworker: implement shared config and worker snapshots" (S1, S2-1 and S2-2 steps 1–6),
   `5f4483f0c` "aworker: integrate snapshots with pool workers" (step 7), `b4d890241` "aworker: record the config path
   in inline mode (D-8)" (step 8). The first one combines several subphases, against the "one change per commit" rule of
   §13.1, by the project owner's decision: they share files and dependencies, and a split commit would not build.
   Pushed to `origin` on 2026-11-17 (`e54578f2c..b4d890241`, together with the 2a-1 … 2a-5 commits). The later commits
-  (S2-2 steps 9–10, S2-3, S2-4, S2-5) are local, not pushed.
+  (S2-2 steps 9–10, S2-3, S2-4, S2-5) were pushed on 2026-11-19; S2-6 is local.
 
 ## 13. Revised plan: standalone Supervisor (S1 closed; S2 in progress, see §12 and §14)
 
@@ -652,6 +654,27 @@ For each case the test records separately:
   and from the U2 false-availability window.
 * The values are recorded in this log with the measurements.
 * Until approved, supervisor mode requires an explicit value.
+
+**D-S9 decided (user, 2026-11-22): `detach-release-timeout-ms` default 2000 ms.** Measurements (S2-6 stage 4,
+`tests/aworker_detach` with `AWORKER_DETACH_SAMPLES=10`; real worker, test peer on loopback, round trip emulated by
+delaying the peer's RLC; every round confirmed every connection):
+
+| load | emulated RTT | RLSD at the peer after DETACH, p99 / max | release confirmed after the request, p50 / p99 / max |
+|---|---|---|---|
+| 20 connections | 0 ms | 2 / 2 ms | 2 / 4 / 4 ms |
+| 20 connections | 20 ms | 2 / 2 ms | 23 / 24 / 24 ms |
+| 20 connections | 50 ms | 2 / 2 ms | 53 / 54 / 54 ms |
+| 20 connections | 100 ms | 2 / 2 ms | 104 / 105 / 105 ms |
+| 20 connections | 200 ms | 2 / 2 ms | 203 / 204 / 204 ms |
+| 200 connections | 0 ms | 10 / 10 ms | 4 / 9 / 9 ms |
+| 200 connections | 100 ms | 6 / 6 ms | 106 / 110 / 110 ms |
+
+Confirmation takes the round trip plus at most ~10 ms. U2: the false-availability window equals the window (SST
+answered SSA for 501 ms with 500 ms), and the window is also how long the session stays CLOSING. 2 s leaves a wide
+margin for MSC processing and WAN round trips, stays far below T(rel) (10 s: no RLSD retransmission inside the
+window), and bounds false availability and the wait for the next BSC to 2 s. Not measured: real MSC processing, SCTP,
+real WAN round trips. (A first series without `TCP_NODELAY` on the test peer showed ~40 ms more: TCP delayed-ACK
+behaviour of the test's M3UA over TCP, removed in the peer.)
 
 Vendor MSCs: the UDTS/CREF sequence (U1) must be shown per vendor before compatibility is claimed (D6).
 
@@ -748,8 +771,8 @@ Decisions after the S2-2 implementation start, at the S2-3 design review (2026-1
 
 The S2-2 decisions (D-1 … D-13, SR, FD, U-1 … U-6 and the final decisions of 2026-11-17) are in §14.5.
 
-**Not approved, still open:** D-S9. D-S12, N5 and the canonical document contents (CD-1) were decided on 2026-11-18,
-before S2-5 (§14.4). D-S3 and D-S4 remain as before (§14.4). D-S10 is resolved by B2.
+**Not approved, still open:** none of these. D-S12, N5 and the canonical document contents (CD-1) were decided on
+2026-11-18, before S2-5 (§14.4); D-S9 on 2026-11-22, from the S2-6 measurements (§13.4). D-S3 and D-S4 remain as before (§14.4). D-S10 is resolved by B2.
 
 ### 14.3 Subphases
 
@@ -919,6 +942,8 @@ not "do not merge".
 * **Objective, tests, acceptance:** §13.4 in full (protocol test peer first; API acceptance, wire transmission, peer
   response and local removal recorded separately). D-S9 decided from the measurements before sign-off; no default is
   invented before that.
+* **Status:** implemented and verified; D-S9 decided 2026-11-22 (2000 ms, §13.4); record, tests and limitations:
+  §14.9.
 
 #### S2-7: BSC session client (opt-in supervisor mode)
 
@@ -957,7 +982,7 @@ not "do not merge".
 | **N5** | Session/operator socket security | **DECIDED 2026-11-18:** peers of the Supervisor's uid or root, both roles; `flock`ed `PATH.lock`; no `supervisor-socket`, no socket (SUP §9.4) | **S2-5** | socket directory and file ownership and mode; peer authorization (`SO_PEERCRED` uid/gid policy, session vs operator role); stale socket handling (only after acquiring the lock, never while another Supervisor holds it); lock semantics (`flock` exclusive non-blocking on a lock file for the Supervisor's lifetime; path); rejection of unauthorized local clients before any processing; abstract-namespace sockets excluded or justified. umask alone is **not** a sufficient policy. |
 | D-S10 | Logging | **resolved by B2** (SUP §7), with limitations; the durable test exists since S2-3 (`tests/aworker_logfile`) | — | `wq` mode unverified, no claim made |
 | D-S3 | Config mismatch → BSC exits | approved direction, detail proposed | S2-7 (behaviour); CD-1 first | — |
-| D-S9 | Detach release timeout | **unresolved** | S2-6 sign-off | §13.4 measurements |
+| D-S9 | Detach release timeout | **DECIDED 2026-11-22:** default 2000 ms (§13.4 measurements) | S2-6 sign-off | §13.4 measurements |
 | D-S7 | Supervisor TCP port | deferred | only if a TCP interface is ever added | — |
 
 ### 14.5 S2-2 implementation record (steps 1–10)
@@ -1211,4 +1236,64 @@ both, 0 sanitizer reports; E2E legacy 46/46 and inline 49/49 (network namespace,
 S2-4); osmo-bsc `--help` identical to S2-4, `--vty-ref-xml` only adds the four new pool commands; `bsc-aworker` links
 no BSC code; harness files and the old build directories unchanged. A first pass found the session test's socket paths
 too long for a long TMPDIR (test fix `a9f13caf4`).
+
+### 14.9 S2-6 implementation record (detached-worker release, D-S9)
+
+| Stage | Content | Commit | Mutations (caught / run) |
+|---|---|---|---|
+| 1 | key `detach-release-timeout-ms` (no default until D-S9; required with a socket); canonical document version 2; STATE carries the detach report (SUP §10.2 counters) | `7ffb306f6` | 8/8 (one after adding a case) |
+| 2 | the worker's DETACHING sequence (SUP §10.1): connection tracking, stop accepting, release per state, the window, unbind at its end, report | `1b33f0f68` | 7/7 |
+| 3 | `tests/aworker_detach`: M3UA/SCCP test peer and the plan §13.4 cases | `b4c7abdd1` | 11/12 for the release classification (one after adding A4); J2 equivalent (below) |
+| 4 | D-S9 measurement series; test peer without Nagle | `560b9972c` | — |
+| 5 | D-S9 decided: default 2000 ms; canonical document version 3 | `fcbb89968` | 6/6 |
+| 6 | documentation (this record; SUP §10 as implemented) | (this revision) | — |
+
+**The DETACHING sequence as implemented** (split-link workers; `aworker.c`): on DETACH, or the data link's EOF or
+error, the data link is closed at once. A new incoming CR is refused (CREF), and connectionless indications are
+dropped and counted. Each tracked SCCP connection that still exists is then handled by its state:
+* AS not active: transport down, nothing sent;
+* active: N-DISCONNECT.req (RLSD), watched;
+* release already in progress: watched, no second RLSD;
+* our CR not yet confirmed: pending CC, no RLSD possible;
+* the peer's CR not answered: CREF.
+
+A watched connection that disappears counts as confirmed. The users are unbound exactly at the end of
+`detach-release-timeout-ms`, and what remains is unconfirmed. STATE carries the report, and SS7, ASP/AS and SCTP are
+untouched. ATTACH is refused, and a repeated DETACH answered, only at the end.
+
+**Observed at the test peer (plan §13.4; the output of `tests/aworker_detach`):**
+* A1: each RLSD once, all before anything the unbind causes; all confirmed.
+* A2: RLSD once, unconfirmed, no RLSD after the unbind.
+* A3: a late RLC hits an unknown reference and gets no answer.
+* A4: the MSC's connection accepted by the BSC is released like the BSC's own.
+* P1: no RLSD at the detach (pending CC); **a CC after the unbind is answered with ERR**.
+* P2: CREF.
+* W1: nothing at the detach.
+* D1: no second RLSD, with RLC withheld or answered in the window.
+* U2 (during the window): CR answered CREF, SST answered SSA (the documented trade-off), UDT dropped.
+* U1 (after the unbind): UDT answered UDTS, CR answered CREF, SST not answered, no SSP.
+* T1: transport down counted, nothing issued; the ASP returns by itself.
+* E1: window 0, the RLSDs are on the wire before the unbind.
+* R1: RLSD repeated at T(rel)/T(repeat_rel) inside a longer window, none after the unbind.
+* RA: after every case a new session binds and a new connection works.
+
+**Tests added or extended:** `tests/aworker_detach` (above; with the worker under ASan as well),
+`aworker_wsplit` W12–W14 and W4 (the window and its default), `aworker_supervisor`, `aworker_canon`,
+`aworker_cfg_write`, `aworker_ipc` S1, `aworker_pool.vty`.
+
+**Mutation survivor:** J2 (a second N-DISCONNECT.req for a release already in progress) is equivalent on the wire:
+libosmo-sigtran's SCOC ignores it in DISCONN_PEND, so case D1 sees one RLSD either way. The worker's own rule is
+defence in depth.
+
+**Incident:** the host restarted during the stage-3 mutation run; it had left mutation J2 in the committed
+`aworker.c`. It was restored from the driver's saved original (identical to the commit, verified), both builds were
+rebuilt, the test re-confirmed, and the run repeated detached. Nothing committed was changed.
+
+**Known limitations:**
+* T2 (AS-PENDING at the detach) was not reproduced: the test peer cannot hold the AS pending while the ASP is up.
+  The untraced AS-PENDING queueing leg stays open.
+* The measurements are on loopback with an emulated round trip, over M3UA over TCP. Real MSC processing, SCTP and WAN
+  round trips were not measured. Vendor MSCs' handling of the U1 UDTS/CREF sequence is not shown (D6).
+* The worker's confirmation is observed by polling every 2 ms; its latency figures include that granularity.
+* osmo-bsc does not attach yet (S2-7): the BSC side of the detach is scripted in the tests.
 

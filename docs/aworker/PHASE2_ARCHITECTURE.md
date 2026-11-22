@@ -17,12 +17,14 @@ Status: **proposal for review**. Nothing in this document is implemented. Phase 
 > Supervisor does. §17 is superseded as noted there. The models, recovery questions, scheduling, connection-loss
 > analysis and the 2b–2e designs remain valid.
 >
-> **Status (2026-11-19, after S2-5):** S1, S2-1 and S2-2 are accepted: the inline form and worker configuration
+> **Status (2026-11-22, after S2-6):** S1, S2-1 and S2-2 are accepted: the inline form and worker configuration
 > snapshots work in legacy mode, with osmo-bsc the workers' parent. S2-3 adds the standalone Supervisor `bsc-aworker`,
 > which runs the pool on its own, without osmo-bsc. S2-4 adds IPC protocol 2.0 (versions, identity, message classes,
 > descriptor passing). S2-5 adds the Supervisor's session socket, BSC sessions with ATTACH/DETACH of the workers' data
 > links, fencing and the operator channel (`bsc-aworker --control`); osmo-bsc does not use them yet (its session
-> client is S2-7). Record: `PHASE2_IMPLEMENTATION_PLAN.md` §12 and §14.5–§14.8.
+> client is S2-7). S2-6 makes a detaching worker release its SCCP connections towards the MSC before it unbinds, within
+> a window decided from protocol measurements (D-S9: 2 s); its SS7/SCTP association is never touched. Record:
+> `PHASE2_IMPLEMENTATION_PLAN.md` §12 and §14.5–§14.9.
 
 Baseline inspected:
 

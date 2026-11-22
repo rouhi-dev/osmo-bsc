@@ -12,9 +12,10 @@ on SIGTERM) and is controlled by signals only. **S2-4: IPC protocol 2.0** -- ver
 classes per channel, descriptor passing (SCM_RIGHTS) with ATTACH/DETACH defined (§8, as implemented). **S2-5:**
 with `supervisor-socket`, the Supervisor's session socket (N5), BSC sessions (§9: admission with the canonical
 document, ATTACH/DETACH of per-session data links, session ECHO, fencing) and the operator channel with its client
-`bsc-aworker --control`; its workers have a control link and data links (minimal detach). **Not implemented:** the
-detached worker's connection release (S2-6), the BSC session client and supervisor mode in osmo-bsc (S2-7): **osmo-bsc
-does not attach to `bsc-aworker` yet** (the tests script the BSC side). Where this document describes more than that,
+`bsc-aworker --control`; its workers have a control link and data links. **S2-6:** a detaching worker releases its
+SCCP connections within `detach-release-timeout-ms` (D-S9: 2000 ms) before it unbinds (§10, as implemented). **Not
+implemented:** the BSC session client and supervisor mode in osmo-bsc (S2-7): **osmo-bsc does not attach to
+`bsc-aworker` yet** (the tests script the BSC side). Where this document describes more than that,
 it describes the target, not existing code. What exists is marked **as implemented** below; plan §12 and §14.5–§14.8
 have the record and the verification results.
 
@@ -515,8 +516,8 @@ a-worker-pool
  protocol-timeout 60
 ! [proposed] 2d, approved default (BSC-only key)
  drain-timeout 300
-! [proposed] no default yet: decided from the S5 protocol tests (D-S9); without it the pool refuses to start
- detach-release-timeout-ms <to be determined>
+! as implemented (S2-6): D-S9 decided from the protocol measurements, default 2000
+ detach-release-timeout-ms 2000
 !
 network
  ! unchanged
@@ -957,10 +958,24 @@ Bound without a BSC: CR and UDT reach `worker_sap_up()`, which drops them, and S
 osmo-msc: `handle_notice_ind()` → `RAN_PEER_EV_UNAVAILABLE` → `ran_peer_discard_all_conns()` + WAIT_RX_RESET [V].
 Other vendors: [T].
 
-### 10.4 Timeout determination: UNRESOLVED/BLOCKING for S5 sign-off
+### 10.4 Timeout determination (D-S9): decided 2026-11-22, 2000 ms
 
-There is no production default until the plan §13.4 protocol tests have produced evidence. The pool refuses to
-start in supervisor mode if no value is configured, until a default is approved [A].
+Decided from the plan §13.4 measurements: confirmation takes the round trip plus at most ~10 ms at 200 connections,
+and the false-availability window equals the window itself (plan §13.4 has the table). `detach-release-timeout-ms`
+defaults to 2000 ms. Before the decision, S2-6 required an explicit value in supervisor mode; that requirement is gone.
+
+### 10.4a As implemented (S2-6)
+
+The sequence of §10.1 is implemented in `aworker.c` for `bsc-aworker` workers, with the counters of §10.2 in STATE.
+The plan §13.4 cases run against a real SCCP test peer (`tests/aworker_detach`). The outcomes that §10.2 and §10.3
+left open were observed:
+* RLSDs are on the wire before anything the unbind causes, even with window 0.
+* Our pending CR gets no RLSD at the detach; a CC arriving after the unbind is answered with ERR.
+* A late RLC is discarded silently.
+* SST is answered SSA during the window and not at all after it.
+* No SSP is sent at the unbind.
+
+AS-PENDING (T2) was not reproduced. Vendor MSCs (D6) are not covered.
 
 ### 10.5 Reattach
 
@@ -1172,7 +1187,7 @@ Handoff requirements for DevOps:
 | D-S6 | Supervisor operational interface | **APPROVED** (S2-0 review): no runtime management VTY server; configuration command registration stays; **implemented** in S2-3 (no socket in the Supervisor) | §5.2. The operator control channel is part of S2-5 and depends on N5 |
 | D-S7 | Supervisor port | VERIFIED: none assigned | Not needed for the MVP; deferred to deployment / port registry; nothing reserved (§5.3) |
 | D-S8 | `on-worker-failure shutdown` | APPROVED DIRECTION; VERIFIED feasible; **implemented** in S2-3 | Global configuration error in supervisor mode; legacy unchanged (§6) |
-| D-S9 | Detach release timeout | **UNRESOLVED/BLOCKING** for S5 sign-off (not S1–S4) | No default; set from plan §13.4 tests; pool refuses supervisor mode without a value until approved (§10.4) |
+| D-S9 | Detach release timeout | **DECIDED** 2026-11-22: 2000 ms, from the plan §13.4 measurements; implemented in S2-6 | No default; set from plan §13.4 tests; pool refuses supervisor mode without a value until approved (§10.4) |
 | D-S10 | Logging | **APPROVED with limitations** (B2, 2026-11-17); worker part implemented in S2-2, Supervisor part, identity (B5) and the durable test in S2-3 | Workers: no log file, stderr inherited (D-2); Supervisor keeps its targets; BSC unchanged; shared file tested for default and `blocking-io` only, `wq` unverified; durable regression test required in S2-3 (§7) |
 | D-S11 | Supersede the previous architecture | APPROVED DIRECTION | Documents updated; `PHASE2_ARCHITECTURE.md` keeps history with explicit supersession notes |
 | D-S12 | ECHO separation | APPROVED DIRECTION; worker defaults APPROVED; session ECHO keys and initial values decided 2026-11-18 (2 s / 3); implemented in S2-5 | Two independent mechanisms; state transitions and effects in §9.2 |
@@ -1189,8 +1204,8 @@ Handoff requirements for DevOps:
 
 | Risk | Impact | Validation / gate | Blocking? |
 |---|---|---|---|
-| RLSD not on the wire before the unbind (untraced AS leg) | stale MSC connections until UDTS or RESET | §13.4 tests (S5) | blocks D-S9 |
-| No RLSD for CONN_PEND_OUT at detach | as above | same | blocks D-S9 |
+| RLSD not on the wire before the unbind (untraced AS leg) | stale MSC connections until UDTS or RESET | §13.4 tests (S5) | resolved in S2-6 for an active AS (RLSDs before the unbind, also with window 0); AS-PENDING not reproduced |
+| No RLSD for CONN_PEND_OUT at detach | as above | same | confirmed in S2-6 (P1): counted as pending CC; a later CC is answered ERR |
 | Detecting AS/ASP active in the worker | classification only | S5 | no |
 | Vendor MSC UDTS/CREF handling | traffic lost until RESET on that vendor | per-vendor test (D6) | blocks vendor claims only |
 | View builder vs parser divergence | ASP in the wrong process; wrong worker view | §4.3 golden tests; prescan re-check; post-parse AS check; since S2-2 also the worker's D-13 text check and post-parse ownership check | S2-1 gate passed; S2-2 checks in place |

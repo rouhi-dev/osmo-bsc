@@ -13,15 +13,15 @@ classes per channel, descriptor passing (SCM_RIGHTS) with ATTACH/DETACH defined 
 with `supervisor-socket`, the Supervisor's session socket (N5), BSC sessions (§9: admission with the canonical
 document, ATTACH/DETACH of per-session data links, session ECHO, fencing) and the operator channel with its client
 `bsc-aworker --control`; its workers have a control link and data links. **S2-6:** a detaching worker releases its
-SCCP connections within `detach-release-timeout-ms` (D-S9: 2000 ms) before it unbinds (§10, as implemented). **Not
-implemented:** the BSC session client and supervisor mode in osmo-bsc (S2-7): **osmo-bsc does not attach to
-`bsc-aworker` yet** (the tests script the BSC side). Where this document describes more than that,
-it describes the target, not existing code. What exists is marked **as implemented** below; plan §12 and §14.5–§14.8
-have the record and the verification results.
+SCCP connections within `detach-release-timeout-ms` (D-S9: 2000 ms) before it unbinds (§10, as implemented). **S2-7:**
+osmo-bsc with `mode supervisor` starts no worker; its session client attaches to the Supervisor's workers (§12, as
+implemented), and a BSC crash leaves the workers, their SCTP associations and M3UA state unchanged (real binaries,
+plan §14.10). Where this document describes more than that, it describes the target, not existing code. What exists is
+marked **as implemented** below; plan §12 and §14.5–§14.10 have the record and the verification results.
 
-**Do not run `bsc-aworker` and osmo-bsc with the same inline pool at the same time (until S2-7).** osmo-bsc does not
-attach to the Supervisor yet: with an inline pool it starts its own workers (legacy mode), so both programs would
-start a worker for every cs7 instance and open the same SCTP associations twice.
+**Run `bsc-aworker` together with osmo-bsc only with `mode supervisor` in `a-worker-pool`.** With the default `mode
+legacy` osmo-bsc starts its own workers, so both programs would start a worker for every cs7 instance and open the
+same SCTP associations twice (`bsc-aworker` logs a notice when it reads a file without `mode supervisor`).
 
 Names (final, decisions B3 and 1 of 2026-11-17): the executable is **`bsc-aworker`**; snapshot memfds are named
 `bsc-aworker-<index>`; fallback directories `bsc-aworker-snap.<random>`. The old name `osmo-bsc-aworker` is not
@@ -829,7 +829,9 @@ death closes the session (EOF).
 
 The old BSC cannot act as an independent pool owner:
 * In supervisor mode it has no spawning code path, and its view contains no transport commands (§4.2).
-* A BSC that receives SESSION_REJECT exits (§4.6).
+* A BSC that receives SESSION_REJECT exits (§4.6). **As implemented (S2-7, user decision 2026-11-22):** for version,
+  config-mismatch and bad-document; on busy and no-sessions it keeps trying with its backoff (it is never admitted
+  while another session exists).
 * A fenced BSC is dead.
 * A second BSC on the same host and address cannot bind the Abis ports while the old one holds them [T]. This is a
   secondary safeguard only.
@@ -1038,6 +1040,15 @@ a new Supervisor (started by external tooling) → fresh pool → session → RE
 
 **Pool shutdown:** only through the Supervisor (SIGTERM, or operator POOL_SHUTDOWN). It runs the existing
 `aworker_pool_stop()` path: GOODBYE flush, grace period, SIGTERM/SIGKILL, collection [V, 2a-1].
+
+**As implemented (S2-7; `aworker_client.c`, `aworker_pool.c` client mode, `osmo_bsc_main.c`):** the BSC lines above
+hold. It connects with a backoff of 1 s, doubling up to 30 s; SESSION_OPEN carries the canonical document in a sealed
+memfd. On WORKER_UP the client-mode pool sets up that worker's data link (asserting boot nonce, incarnation and
+session); the worker is READY once that handshake completed and its cs7 entries match the configuration, then
+`aworker_users.c` binds and RESET follows. WORKER_DOWN, the data link's end or the session's end make its users
+unavailable; the session's end starts the reconnect. A planned stop sends SESSION_CLOSE, no GOODBYE. `show a-worker-pool`
+shows the session; `a-worker-pool reset worker N` is forwarded to the Supervisor (§5.2), its answer logged.
+Shown with the real binaries in plan §14.10 (`real_s27.py`).
 
 ## 13. Supervisor failure scope (APPROVED DIRECTION)
 

@@ -13,8 +13,9 @@ below). Baseline: `a-worker-pool` at `e54578f2c` (Phase 1).
 >
 > **Status (2026-11-22):** S1, S2-1 and S2-2 are closed and accepted (S2-2 record: §14.5). S2-3 (`bsc-aworker`,
 > §14.6), S2-4 (IPC 2.0, §14.7) and S2-5 (sessions, §14.8) are accepted. S2-6, the detached worker's release of its
-> SCCP connections with D-S9 decided (2 s), is implemented and verified (§14.9); S2-7 and S2-8 have not started. The
-> executable name is `bsc-aworker` (decision B3).
+> SCCP connections with D-S9 decided (2 s), is complete (§14.9). S2-7, osmo-bsc's session client (`mode
+> supervisor`), is implemented and verified with the real binaries (§14.10); S2-8 has not started. The executable name
+> is `bsc-aworker` (decision B3).
 
 ## 0. Approved decisions this plan implements
 
@@ -559,12 +560,14 @@ default is now 60 s; an explicit `startup-timeout` still replaces it. The manual
   one by one; record in §14.8. Pushed to `origin` on 2026-11-19 (`b4d890241..5402e1d8a`).
 * **S2-6** (detached-worker release, D-S9): stages 1–6 implemented, verified and committed one by one; record in
   §14.9. Local, not pushed.
+* **S2-7** (osmo-bsc session client, `mode supervisor`): stages 1–4 implemented, verified and committed one by one;
+  record in §14.10. Local, not pushed.
 * **Commits:** `15c749359` "aworker: implement shared config and worker snapshots" (S1, S2-1 and S2-2 steps 1–6),
   `5f4483f0c` "aworker: integrate snapshots with pool workers" (step 7), `b4d890241` "aworker: record the config path
   in inline mode (D-8)" (step 8). The first one combines several subphases, against the "one change per commit" rule of
   §13.1, by the project owner's decision: they share files and dependencies, and a split commit would not build.
   Pushed to `origin` on 2026-11-17 (`e54578f2c..b4d890241`, together with the 2a-1 … 2a-5 commits). The later commits
-  (S2-2 steps 9–10, S2-3, S2-4, S2-5) were pushed on 2026-11-19; S2-6 is local.
+  (S2-2 steps 9–10, S2-3, S2-4, S2-5) were pushed on 2026-11-19; S2-6 and S2-7 are local.
 
 ## 13. Revised plan: standalone Supervisor (S1 closed; S2 in progress, see §12 and §14)
 
@@ -967,6 +970,8 @@ not "do not merge".
 | worker restarts | Supervisor `starts` counter and restart record unchanged; no spawn logged |
 
   A surviving Supervisor PID alone is not accepted as evidence.
+* **Status:** implemented and verified with the real binaries; record, the evidence table as measured, and
+  limitations: §14.10.
 
 #### S2-8: E2E acceptance
 
@@ -1296,4 +1301,71 @@ rebuilt, the test re-confirmed, and the run repeated detached. Nothing committed
   round trips were not measured. Vendor MSCs' handling of the U1 UDTS/CREF sequence is not shown (D6).
 * The worker's confirmation is observed by polling every 2 ms; its latency figures include that granularity.
 * osmo-bsc does not attach yet (S2-7): the BSC side of the detach is scripted in the tests.
+
+### 14.10 S2-7 implementation record (osmo-bsc session client, `mode supervisor`)
+
+**Decision taken during S2-7 (user, 2026-11-22):** the BSC exits 1 on SESSION_REJECT for version, config-mismatch and
+bad-document (global configuration errors, D-S3), and keeps trying with its backoff on busy and no-sessions. The
+literal text "exits on reject" (SUP §9.3) would make a BSC restarted within the 2 s detach window of its predecessor
+exit instead of reattaching. A second BSC against a live session keeps trying and is never admitted.
+
+| Stage | Content | Commit | Mutations (caught / run) |
+|---|---|---|---|
+| 1 | `mode (legacy\|supervisor)` in `a-worker-pool` (default legacy, written only when supervisor); osmo-bsc's rules for supervisor mode (`aworker_pool_client_check()`: inline form, `supervisor-socket`, `on-worker-failure restart`); canonical document version 4 (P carries the mode) | `73a2e11ea` | 8/8 |
+| 2 | client-mode pool (WORKER_UP data links; READY after the data handshake and the cs7 check; WORKER_DOWN/data EOF/session end → users unavailable; stop without GOODBYE) and the session client (`aworker_client.c`: connect with backoff 1–30 s, SESSION_OPEN with the document memfd, reject handling as decided, ECHO the Supervisor (log only), reconnect, SESSION_CLOSE at stop) | `654ba8132` | 7/9; N4, N8 covered by the data links' end (below) |
+| 3 | osmo-bsc: supervisor mode instead of `aworker_pool_start()` (no fork; `-D` possible), `aworker_client_stop()` at the end; `a-worker-pool reset worker N` forwarded to the Supervisor | `7f09a94a6` | 4/4 (against the real binaries) |
+| 4 | documentation (this record; SUP as implemented) | (this revision) | — |
+
+**Tests:**
+* `tests/aworker_client` C1–C8: the real `bsc-aworker` and workers, clients from `libaworker` as separate processes
+  reading their configuration with osmo-bsc's reader:
+  * attach, bind, planned stop: the same worker processes, no GOODBYE;
+  * busy, then admitted;
+  * a killed worker: only it is affected; a killed client: the workers are unchanged and a new client reattaches to
+    the same incarnations;
+  * a killed Supervisor: reconnect to a new one;
+  * pool shutdown; no Supervisor yet;
+  * config mismatch: exit 1.
+* `real_s27.py` (in `~/dev/osmo-bsc-a-worker-pool-e2e`, beside `run_e2e.py`, whose topology it imports unchanged; run
+  in the network-namespace wrapper): real osmo-hlr, osmo-stp (SCTP/M3UA), osmo-mgw, two osmo-msc, osmo-bts-virtual,
+  virtphy and mobile, with `bsc-aworker` and osmo-bsc in supervisor mode. 48/48 checks on the normal build and on the
+  ASan build (0 sanitizer reports).
+
+**Transport survival evidence (clarification D)**, recorded by `real_s27.py` before the BSC is SIGKILLed, after the
+kill, and after the reattach (run 3, normal build, 48/48; evidence in `s2-7/stage3/real/run3/summary.json`):
+
+| Item | How it is recorded | Result |
+|---|---|---|
+| worker PID | Supervisor STATUS and `/proc` | worker 0: 479621, worker 1: 479622 throughout |
+| worker incarnation | Supervisor STATUS, WORKER_UP | 1 and 1 throughout |
+| SCTP association | the worker's socket inodes in `/proc/<pid>/fd`, matched in `/proc/net/sctp/assocs` | worker 0: inode 621123, local port 43878 → 2905, state 3 (ESTABLISHED); worker 1: inode 620494, 49778 → 2905, state 3; unchanged before, after the kill, after the reattach |
+| M3UA ASP/AS | STP VTY `show cs7 instance 0 asp`; the workers' log after the kill | the same four ASPs ASP_ACTIVE before, during and after; no ASP state change logged |
+| CS7/SCCP readiness | Supervisor STATUS READY; the restarted BSC's log | READY throughout; SSN 254 rebound in both workers after the reattach; BSSMAP RESET/RESET-ACK on both A links again |
+| worker restarts | the Supervisor's spawn log lines | 2 (the initial starts) before and after: no spawn |
+
+The PIDs and inodes above are from that run; every run compares its own values.
+
+**Legacy unchanged:** `make check` 27/27 (normal, ASan), VTY transcripts 5/5, E2E legacy 46/46 and inline 49/49,
+`real_s22.py` identical to its golden.
+
+**Mutation survivors (stage 2):**
+* N4 (WORKER_DOWN ignored): every WORKER_DOWN comes with the end of that worker's data link.
+* N8 (the session's end not acted on): every end of a session also ends the data links (the Supervisor's death or
+  shutdown ends the workers, a session it closes detaches them).
+
+In both cases the data-link EOF path makes the users unavailable; the explicit paths are defence in depth. Stage 2's
+first mutation run was invalid: the driver relinks only its `tests` entries, and the client code runs inside the test
+program, so the run had tested an unmutated binary. It was repeated with a command that relinks the test first; the
+results above are from that run. (Earlier phases' runs mutated code that runs in `bsc-aworker` or osmo-bsc, which the
+driver rebuilds, or listed the affected tests.)
+
+**Known limitations:**
+* osmo-bts ends itself when its BSC goes away ("Abis close"); `real_s27.py` starts it again after the BSC's restart,
+  as a deployment's process manager would. Subscriber continuity is out of scope (SUP §1).
+* The reset forwarded from the BSC's VTY is asynchronous: the VTY says it was forwarded, the Supervisor's answer is
+  logged.
+* The BSC's own ECHO to the Supervisor is only logged (SUP §9.2); no test observes an unresponsive Supervisor.
+* `real_s27.py` is not part of `make check` (it needs the full Osmocom stack and ports in a network namespace).
+* Defensive paths no test can reach legitimately are not mutation-tested: a WORKER_UP with cs7 entries that differ
+  from the configuration (the canonical document already makes them equal), and a stale WORKER_UP.
 

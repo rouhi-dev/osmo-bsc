@@ -49,6 +49,7 @@
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_canon.h>
+#include <osmocom/bsc/aworker_client.h>
 #include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/aworker_pool_internal.h>
 #include <osmocom/bsc/aworker_cfg_scan.h>
@@ -2002,6 +2003,201 @@ static void stop_processes(struct aworker_pool *pool)
 	}
 }
 
+/***********************************************************************
+ * Client mode (osmo-bsc, 'mode supervisor'; S2-7)
+ ***********************************************************************/
+
+static void client_worker_lost(struct aworker *w, const char *why)
+{
+	bool was_up = w->link || w->state != AWORKER_ST_STOPPED;
+
+	if (w->link) {
+		aworker_ipc_link_free(w->link);
+		w->link = NULL;
+	}
+	if (!was_up)
+		return;
+	LOGW(w, LOGL_NOTICE, "not reachable any more (incarnation %u): %s\n", w->starts, why);
+	w->state = AWORKER_ST_STOPPED;
+	w->cs7_reported = false;
+	memset(&w->cs7, 0, sizeof(w->cs7));
+	/* Every SCCP connection of its cs7 instances is torn down, its RESET FSMs restart: as for a lost worker. */
+	if (g_user_hooks)
+		g_user_hooks->worker_lost(w);
+}
+
+static void client_link_ready_cb(struct aworker_ipc_link *link, const struct aworker_ipc_hello *peer)
+{
+	struct aworker *w = aworker_ipc_link_get_priv(link);
+	struct aworker_pool *pool = w->pool;
+	unsigned int i, j;
+
+	/* The cs7 entries came with WORKER_UP: they must be what the configuration gives this worker, and no other
+	 * worker may hold one of them (as handle_cs7_info() checks a worker's CS7_INFO). */
+	if (!ownership_claim_ok(w, &w->cs7)) {
+		w->state = AWORKER_ST_FAILED;
+		w->fail_reason = AWORKER_FAIL_OWNERSHIP;
+		aworker_ipc_link_close(link);
+		return;
+	}
+	for (i = 0; i < w->cs7.count; i++) {
+		for (j = 0; j < pool->num; j++) {
+			struct aworker *other = pool->worker[j];
+			if (other != w && other->cs7_reported && cs7_entry(other, w->cs7.e[i].cs7_id)) {
+				LOGW(w, LOGL_ERROR, "cs7 instance %u is held by worker %u already; not using this worker\n",
+				     w->cs7.e[i].cs7_id, other->idx);
+				aworker_ipc_link_close(link);
+				return;
+			}
+		}
+	}
+	w->cs7_reported = true;
+	w->state = AWORKER_ST_READY;
+	w->ready_seen = true;
+	osmo_clock_gettime(CLOCK_MONOTONIC, &w->ready_since);
+	for (i = 0; i < w->cs7.count; i++)
+		LOGW(w, LOGL_NOTICE, "attached (incarnation %u): owns cs7 instance %u, point-code %u, %s, %u AS(s)\n",
+		     w->starts, w->cs7.e[i].cs7_id, w->cs7.e[i].primary_pc,
+		     osmo_ss7_asp_protocol_name(w->cs7.e[i].asp_proto), w->cs7.e[i].num_as);
+	if (g_user_hooks)
+		g_user_hooks->worker_ready(pool);
+}
+
+static void client_link_rx_cb(struct aworker_ipc_link *link, const struct aworker_ipc_msg *m)
+{
+	struct aworker *w = aworker_ipc_link_get_priv(link);
+
+	switch (m->type) {
+	case AWORKER_IPC_MT_USER_BIND_RESULT:
+	case AWORKER_IPC_MT_SCU_UP:
+	case AWORKER_IPC_MT_TX_FAILED:
+		user_msg_rx(w, m);
+		return;
+	default:
+		LOGW(w, LOGL_ERROR, "unexpected %s on the data link; closing it\n", aworker_ipc_msg_type_name(m->type));
+		aworker_ipc_link_close(link);
+		return;
+	}
+}
+
+static void client_link_closed_cb(struct aworker_ipc_link *link, const struct aworker_ipc_link_close_info *info)
+{
+	struct aworker *w = aworker_ipc_link_get_priv(link);
+	char why[128];
+
+	snprintf(why, sizeof(why), "data link closed: %s (%d)",
+		 info->reason == AWORKER_IPC_CLOSE_PEER_EOF ? "EOF" : aworker_ipc_close_reason_name(info->reason), info->err);
+	client_worker_lost(w, why);
+}
+
+static const struct aworker_ipc_link_ops client_link_ops = {
+	.ready_cb = client_link_ready_cb,
+	.rx_cb = client_link_rx_cb,
+	.closed_cb = client_link_closed_cb,
+};
+
+int aworker_pool_start_client(void *ctx)
+{
+	struct aworker_pool *pool;
+
+	OSMO_ASSERT(!g_pool);
+	if (!aworker_pool_client_mode())
+		return -EINVAL;
+	pool = pool_alloc(ctx, g_cfg.num_workers);
+	if (!pool)
+		return -ENOMEM;
+	pool->client = true;
+	if (ownership_build(&pool->cfg, &pool->own) < 0) {
+		pool_free(pool);
+		return -EINVAL;
+	}
+	ownership_log(pool);
+	g_pool = pool;
+	LOGPAW(LOGL_NOTICE, "A-worker pool in supervisor mode: %u worker(s), run by the Supervisor at %s; none is"
+	       " started here\n", pool->num, pool->cfg.supervisor_socket);
+	return 0;
+}
+
+void aworker_pool_client_worker_up(unsigned int idx, uint64_t boot_nonce, uint32_t inc, uint32_t session_id,
+				   const struct aworker_ipc_cs7_info *cs7, int fd)
+{
+	struct aworker_pool *pool = g_pool;
+	struct aworker_ipc_link_cfg cfg = {
+		.role = AWORKER_IPC_ROLE_MAIN,
+		.pid = (uint32_t)getpid(),
+		.ident = aworker_program_name,
+		.log_cat = aworker_log_cat,
+		.classes = AWORKER_IPC_CLASS_DATA,
+		/* Only this worker's end of this very session completes the handshake. */
+		.id = { .boot_nonce = boot_nonce, .incarnation = inc, .session_id = session_id },
+	};
+	struct aworker *w;
+	int rc;
+
+	if (!pool || !pool->client || pool->stopping || idx >= pool->num) {
+		LOGPAW(LOGL_ERROR, "WORKER_UP for worker %u, which this pool does not have; ignored\n", idx);
+		close(fd);
+		return;
+	}
+	w = pool->worker[idx];
+	if (w->link || w->state != AWORKER_ST_STOPPED)
+		client_worker_lost(w, "replaced by a new WORKER_UP");
+	cfg.worker_idx = (uint16_t)idx;
+	rc = aworker_ipc_link_alloc(&w->link, pool->ctx, fd, &cfg, &client_link_ops, w);
+	if (rc < 0) {
+		LOGW(w, LOGL_ERROR, "cannot set up its data link: %s\n", strerror(-rc));
+		close(fd);
+		w->link = NULL;
+		return;
+	}
+	w->starts = inc;
+	w->cs7 = *cs7;
+	w->cs7_reported = false;
+	w->state = AWORKER_ST_STARTING;
+	w->main_fd = -1;
+	LOGW(w, LOGL_INFO, "WORKER_UP: incarnation %u, session %u; waiting for the data link\n", inc, session_id);
+}
+
+void aworker_pool_client_worker_down(unsigned int idx, const char *why)
+{
+	struct aworker_pool *pool = g_pool;
+
+	if (!pool || !pool->client || idx >= pool->num)
+		return;
+	client_worker_lost(pool->worker[idx], why);
+}
+
+void aworker_pool_client_all_down(const char *why)
+{
+	struct aworker_pool *pool = g_pool;
+	unsigned int i;
+
+	if (!pool || !pool->client)
+		return;
+	for (i = 0; i < pool->num; i++)
+		client_worker_lost(pool->worker[i], why);
+}
+
+/* Client mode: the workers are not ours -- no GOODBYE, no signal; only our data links end. */
+static void client_pool_stop(struct aworker_pool *pool)
+{
+	unsigned int i;
+
+	pool->stopping = true;
+	for (i = 0; i < pool->num; i++) {
+		struct aworker *w = pool->worker[i];
+		if (w->link) {
+			aworker_ipc_link_free(w->link);
+			w->link = NULL;
+		}
+		w->state = AWORKER_ST_STOPPED;
+	}
+	if (g_user_hooks)
+		g_user_hooks->pool_stopped(pool);
+	g_pool = NULL;
+	pool_free(pool);
+}
+
 void aworker_pool_stop(void)
 {
 	struct aworker_pool *pool = g_pool;
@@ -2010,6 +2206,10 @@ void aworker_pool_stop(void)
 
 	if (!pool)
 		return;
+	if (pool->client) {
+		client_pool_stop(pool);
+		return;
+	}
 	/* No worker is (re)started from here on: neither the failure policy (see 'stopping') nor a timer that
 	 * fires while the event loop is polled below. */
 	pool->stopping = true;
@@ -2184,6 +2384,8 @@ void aworker_pool_dump_vty(struct vty *vty)
 		return;
 	}
 
+	if (g_pool->client)
+		aworker_client_dump_vty(vty);
 	vty_out(vty, "A-worker pool: %u worker(s), on-worker-failure %s, startup-timeout %u s,"
 		" restart-delay %u s (max %u s), stable-time %u s%s", g_pool->num,
 		get_value_string(aworker_failure_policy_names, g_pool->cfg.on_failure), g_pool->cfg.startup_timeout,

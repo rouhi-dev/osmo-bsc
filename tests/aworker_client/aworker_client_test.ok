@@ -1,0 +1,19 @@
+C1: attach, bind over the data links, planned stop (SESSION_CLOSE, no GOODBYE)
+  both workers READY over WORKER_UP (incarnation 1), an SCCP user bound in each: yes
+  stopped: the Supervisor saw SESSION_CLOSE; same worker processes, no GOODBYE: yes
+C2: a second client while the first holds the session: busy, it keeps trying, and is admitted later
+  second client: refused (busy), still running: yes
+  the first stops: the second is admitted: yes
+C3: a worker is killed: only its users become unavailable, the replacement is attached
+  client: worker 1 lost and ready again with incarnation 2: yes; worker 0 lost: no
+C4: the client is SIGKILLed: the workers stay (same processes), and a new client attaches to them
+  same worker processes after the kill and the reattach: yes; the same incarnations (1, 2): yes
+C5: the Supervisor is killed: every worker unavailable; a new Supervisor: the client attaches again
+  reattached to the new Supervisor: yes
+C6: pool shutdown by the operator: the client is told, loses the workers and keeps trying
+  client: SESSION_CLOSE (pool shutdown); still running: yes
+C7: no Supervisor yet: the client keeps trying with the backoff and attaches once it is there
+  attached after the Supervisor came: yes
+C8: another configuration (restart-delay 2): refused config-mismatch, the client exits 1
+  exit 1; the reason names the differing line
+PASSED

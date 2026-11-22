@@ -820,9 +820,8 @@ static void detach(uint8_t cause)
 	g_w.session_id = 0;
 	g_w.detach_cause = cause;
 	memset(&g_w.rep, 0, sizeof(g_w.rep));
-	/* D-S9: no default; without a configured window (no Supervisor sessions) the release is requested and the users
-	 * are unbound right after. */
-	g_w.rep.window_ms = cfg->detach_release_timeout_set ? cfg->detach_release_timeout_ms : 0;
+	/* D-S9: 'detach-release-timeout-ms', default AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS. */
+	g_w.rep.window_ms = cfg->detach_release_timeout_ms;
 	osmo_clock_gettime(CLOCK_MONOTONIC, &g_w.detach_t0);
 
 	llist_for_each_entry(wu, &g_w.users, entry) {

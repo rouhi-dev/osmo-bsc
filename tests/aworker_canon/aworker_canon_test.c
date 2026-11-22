@@ -248,14 +248,15 @@ static void test_n(void)
 	printf("N1: the reference document (Supervisor's reader)\n");
 	g_ref = build(SUPERVISOR, base, &g_ref_len);
 	printf("%s", g_ref);
-	CHECK(!strncmp(g_ref, "aworker-canonical-config 2\n", 27));
+	CHECK(!strncmp(g_ref, "aworker-canonical-config 3\n", 27));
 
 	printf("N2: the same configuration read by osmo-bsc's inline reader gives the same document\n");
 	same("BSC view", BSC, base);
 
 	printf("N3: defaults are explicit: writing a default value changes nothing\n");
 	t = variant(" workers 2\n", " workers 2\n restart-delay 5\n startup-timeout 60\n session-echo-interval 2\n"
-		    " session-echo-misses 3\n max-restarts 5 window 300\n on-worker-failure restart\n");
+		    " session-echo-misses 3\n max-restarts 5 window 300\n on-worker-failure restart\n"
+		    " detach-release-timeout-ms 2000\n");
 	same("all defaults written out", SUPERVISOR, t);
 	same("all defaults written out (BSC)", BSC, t);
 	talloc_free(t);
@@ -284,7 +285,7 @@ static void test_n(void)
 	differs("session-echo-interval 5", BSC, t, 12, "part P");
 	talloc_free(t);
 	t = variant(" workers 2\n", " workers 2\n detach-release-timeout-ms 0\n");
-	differs("detach-release-timeout-ms 0 (configured, against none)", BSC, t, 14, "part P");
+	differs("detach-release-timeout-ms 0 (against the default 2000)", BSC, t, 14, "part P");
 	talloc_free(t);
 	/* (the Supervisor's reader requires the release window with a socket, S2-6) */
 	t = variant(" workers 2\n", " workers 2\n supervisor-socket /run/x.sock\n detach-release-timeout-ms 0\n");

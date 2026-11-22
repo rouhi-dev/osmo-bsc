@@ -7,6 +7,7 @@ W3: ATTACH while attached is refused; the descriptor is closed unused
   ATTACH(6): STATE session 6 attached attach-refused, users unbound 0
 W4: DETACH: users unbound, the data link closed (EOF at the BSC end)
   DETACH(5): STATE session 5 detached detach-req, users unbound 1
+  window applied: 2000 ms
   BSC end: peer-eof
 W5: DETACH again: answered the same way (idempotent)
   DETACH(5) again: STATE session 5 detached detach-req, users unbound 0

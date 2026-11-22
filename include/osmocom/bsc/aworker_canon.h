@@ -25,7 +25,7 @@
  * by this code in both processes, from what each of them parsed; raw files are never compared. Text, one line per
  * item, each ending in '\n'; three parts (CD-1, as proposed in PHASE2_SUPERVISOR.md §4.6 and approved for S2-5):
  *
- *   H  "aworker-canonical-config 2"
+ *   H  "aworker-canonical-config 3"
  *      The representation version. ANY change to what this file writes -- a key added, an order or a format changed --
  *      changes it; a different H is a configuration mismatch of its own.
  *   P  "P <key> <value...>", the EFFECTIVE pool definition: every Supervisor- and worker-relevant 'a-worker-pool' value
@@ -38,7 +38,8 @@
  *        on-worker-failure restart|shutdown
  *        session-echo-interval S
  *        session-echo-misses N
- *        detach-release-timeout-ms N | none       (since version 2, S2-6)
+ *        detach-release-timeout-ms N              (since version 2, S2-6; version 3: always a number, D-S9 default
+ *                                                  explicit)
  *      Integers in decimal, enumerations by their VTY keyword. BSC-only keys (none exists yet; drain-timeout and the
  *      admission keys when they come) are excluded, so that BSC-only tuning never forces a pool restart.
  *   C  "C <worker> <depth> <token> <token>...", the worker-owned cs7 subtrees: for each worker in ascending index,
@@ -59,7 +60,7 @@
 struct aworker_pool_cfg;
 struct aworker_cfg_model;
 
-#define AWORKER_CANON_VERSION	2
+#define AWORKER_CANON_VERSION	3
 #define AWORKER_CANON_HEADER	"aworker-canonical-config"
 /*! Largest document either side builds or accepts (SESSION_OPEN passes it in a sealed memfd). */
 #define AWORKER_CANON_MAX	(512 * 1024)

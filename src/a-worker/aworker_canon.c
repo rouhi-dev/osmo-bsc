@@ -140,10 +140,7 @@ char *aworker_canon_build(void *ctx, const struct aworker_pool_cfg *cfg, const s
 	add(&d, "P on-worker-failure %s\n", get_value_string(aworker_failure_policy_names, cfg->on_failure));
 	add(&d, "P session-echo-interval %u\n", cfg->session_echo_interval);
 	add(&d, "P session-echo-misses %u\n", cfg->session_echo_misses);
-	if (cfg->detach_release_timeout_set)
-		add(&d, "P detach-release-timeout-ms %u\n", cfg->detach_release_timeout_ms);
-	else
-		add(&d, "P detach-release-timeout-ms none\n");
+	add(&d, "P detach-release-timeout-ms %u\n", cfg->detach_release_timeout_ms);
 
 	/* C: each worker's cs7 subtree(s), in file order. */
 	for (i = 0; i < cfg->num_workers && i < AWORKER_POOL_MAX_WORKERS && !d.err; i++) {

@@ -2310,6 +2310,9 @@ int aworker_pool_reset_worker(unsigned int idx)
 		return -EINVAL;
 	if (g_pool->stopping)
 		return -ESHUTDOWN;
+	/* Supervisor mode: the workers are the Supervisor's (aworker_client_forward_reset()). */
+	if (g_pool->client)
+		return -EOPNOTSUPP;
 	w = g_pool->worker[idx];
 	if (w->state != AWORKER_ST_FAILED)
 		return -EBUSY;

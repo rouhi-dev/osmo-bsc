@@ -63,13 +63,24 @@ a-worker-pool
  workers 0
  session-echo-misses 4
 detach-release-timeout-ms 0: written (configured)
-  the release window 0: VTY config file: the file read; refusal: no
+  the release window 0 (and mode supervisor): VTY config file: the file read; refusal: no
   VTY 'write': saved
   VTY 'write file <other path>': saved
   CTRL 'SET write-config-file <other path>': OK
   CTRL 'SET write-config-file overwrite': OK
   written, detach-release-timeout-ms 0 (configured):
 a-worker-pool
+ mode supervisor
  workers 0
  detach-release-timeout-ms 0
+mode supervisor: no socket
+  mode supervisor without supervisor-socket: read 0, client mode yes, client check refused
+mode supervisor: file form
+  mode supervisor with the file form: read 0, client mode yes, client check refused
+mode supervisor: on-worker-failure shutdown
+  mode supervisor with on-worker-failure shutdown: read 0, client mode yes, client check refused
+mode supervisor: accepted
+  mode supervisor, inline, with a socket: read 0, client mode yes, client check ok
+mode legacy: not client mode
+  mode legacy (the default): read 0, client mode no, client check ok
 PASSED

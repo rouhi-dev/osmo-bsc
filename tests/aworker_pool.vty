@@ -3,6 +3,7 @@ OsmoBSC# configure terminal
 OsmoBSC(config)# a-worker-pool
 OsmoBSC(config-a-worker-pool)# list
 ...
+  mode (legacy|supervisor)
   workers <0-16>
   worker <0-15> config-file FILE
   no worker <0-15> config-file
@@ -94,6 +95,19 @@ a-worker-pool
  session-echo-misses 4
 ...
 
+OsmoBSC(config-a-worker-pool)# mode remote
+% Unknown command.
+OsmoBSC(config-a-worker-pool)# mode supervisor
+% Changes to 'a-worker-pool' take effect after restarting osmo-bsc
+OsmoBSC(config-a-worker-pool)# show running-config
+...
+a-worker-pool
+ mode supervisor
+ workers 0
+...
+
+OsmoBSC(config-a-worker-pool)# mode legacy
+% Changes to 'a-worker-pool' take effect after restarting osmo-bsc
 OsmoBSC(config-a-worker-pool)# detach-release-timeout-ms 600001
 % Unknown command.
 OsmoBSC(config-a-worker-pool)# detach-release-timeout-ms 250

@@ -908,7 +908,7 @@ static void x_admission(struct sup *s)
 	CHECK(cli_open(&c2, g_sock));
 	session_open(&c2, bad, g_doc_len, g_doc_len, AWORKER_IPC_SESSION_VERSION, true);
 	printf("  another configuration: %s (%s)\n", aworker_ipc_reject_reason_name(c2.reject_reason), c2.text);
-	CHECK(c2.rejected && c2.reject_reason == AWORKER_IPC_REJ_CONFIG_MISMATCH && strstr(c2.text, "line 7, part P"));
+	CHECK(c2.rejected && c2.reject_reason == AWORKER_IPC_REJ_CONFIG_MISMATCH && strstr(c2.text, "line 8, part P"));
 	cli_free(&c2);
 	talloc_free(bad);
 

@@ -258,6 +258,7 @@ AC_OUTPUT(
     tests/aworker_canon/Makefile
     tests/aworker_session/Makefile
     tests/aworker_detach/Makefile
+    tests/aworker_client/Makefile
     tests/bsc/Makefile
     tests/codec_pref/Makefile
     tests/gsm0408/Makefile

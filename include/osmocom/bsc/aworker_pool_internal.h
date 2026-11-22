@@ -113,6 +113,9 @@ struct aworker_pool {
 	struct osmo_timer_list startup_timer;
 	struct ownership own;			/*!< expected ownership, built at start */
 	bool no_fork;				/*!< started with aworker_pool_start_with_fds() */
+	/*! osmo-bsc in supervisor mode (S2-7, aworker_pool_start_client()): no process of its own; each worker's link
+	 * is the data link of the current session (WORKER_UP), the bsc-aworker Supervisor runs the processes. */
+	bool client;
 	uint64_t boot_nonce;			/*!< random, never 0: this pool's identity in every worker HELLO */
 	bool stopping;
 	/*! Inline form: each worker's configuration snapshot (aworker_snapshot.h), made from the main configuration file
@@ -191,3 +194,15 @@ struct aworker_pool_session_hooks {
 	void (*rx_state)(struct aworker *w, const struct aworker_ipc_msg *m);
 };
 void aworker_pool_set_session_hooks(const struct aworker_pool_session_hooks *hooks);
+
+/* Client mode (S2-7): what the session client (aworker_client.c) tells the pool. */
+/*! Start the pool in client mode: the configured workers, none running, no process started. \returns 0 or -errno. */
+int aworker_pool_start_client(void *ctx);
+/*! WORKER_UP: worker idx (incarnation inc) of session session_id is reachable over fd (taken in every case), a data
+ * link asserting the Supervisor's boot nonce, the incarnation and the session. The worker becomes READY once that
+ * link's handshake completed and its cs7 entries match the configuration. */
+void aworker_pool_client_worker_up(unsigned int idx, uint64_t boot_nonce, uint32_t inc, uint32_t session_id,
+				   const struct aworker_ipc_cs7_info *cs7, int fd);
+/*! WORKER_DOWN, or the session's end: the worker is not reachable any more (its users become unavailable). */
+void aworker_pool_client_worker_down(unsigned int idx, const char *why);
+void aworker_pool_client_all_down(const char *why);

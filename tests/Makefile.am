@@ -14,6 +14,7 @@ SUBDIRS = \
 	aworker_canon \
 	aworker_session \
 	aworker_detach \
+	aworker_client \
 	bsc \
 	codec_pref \
 	gsm0408 \

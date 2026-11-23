@@ -1,5 +1,5 @@
 N1: the reference document (Supervisor's reader)
-aworker-canonical-config 4
+aworker-canonical-config 5
 P mode legacy
 P workers 2
 P worker 0 cs7-instance 0
@@ -11,6 +11,8 @@ P restart-delay-max 60
 P stable-time 60
 P max-restarts 5 window 300
 P on-worker-failure restart
+P echo-interval 2
+P echo-misses 3
 P session-echo-interval 2
 P session-echo-misses 3
 P detach-release-timeout-ms 2000
@@ -43,15 +45,17 @@ N5: what is not part of the document: logging, and a cs7 instance no worker owns
   cs7 instance 5 changed: identical
 N6: every difference that is part of the document is found, at its line
   restart-delay 6: line 8, part P (a-worker-pool): ours 'P restart-delay 5', theirs 'P restart-delay 6'
-  session-echo-interval 5: line 13, part P (a-worker-pool): ours 'P session-echo-interval 2', theirs 'P session-echo-interval 5'
-  detach-release-timeout-ms 0 (against the default 2000): line 15, part P (a-worker-pool): ours 'P detach-release-timeout-ms 2000', theirs 'P detach-release-timeout-ms 0'
+  session-echo-interval 5: line 15, part P (a-worker-pool): ours 'P session-echo-interval 2', theirs 'P session-echo-interval 5'
+  echo-interval 5 (worker ECHO, version 5): line 13, part P (a-worker-pool): ours 'P echo-interval 2', theirs 'P echo-interval 5'
+  echo-misses 4 (worker ECHO, version 5): line 14, part P (a-worker-pool): ours 'P echo-misses 3', theirs 'P echo-misses 4'
+  detach-release-timeout-ms 0 (against the default 2000): line 17, part P (a-worker-pool): ours 'P detach-release-timeout-ms 2000', theirs 'P detach-release-timeout-ms 0'
   mode supervisor: line 2, part P (a-worker-pool): ours 'P mode legacy', theirs 'P mode supervisor'
   supervisor-socket set: line 6, part P (a-worker-pool): ours 'P supervisor-socket none', theirs 'P supervisor-socket /run/x.sock'
-  worker 1's remote-ip: line 29, part C (cs7 configuration of worker 1): ours 'C 1 2 remote-ip 127.0.0.2', theirs 'C 1 2 remote-ip 127.0.0.3'
-  worker 0's commands reordered: line 19, part C (cs7 configuration of worker 0): ours 'C 0 2 remote-ip 127.0.0.1', theirs 'C 0 2 local-ip 127.0.0.1'
-  the same point code spelled differently (a false mismatch, CD-1): line 24, part C (cs7 configuration of worker 1): ours 'C 1 1 point-code 0.23.4', theirs 'C 1 1 point-code 188'
+  worker 1's remote-ip: line 31, part C (cs7 configuration of worker 1): ours 'C 1 2 remote-ip 127.0.0.2', theirs 'C 1 2 remote-ip 127.0.0.3'
+  worker 0's commands reordered: line 21, part C (cs7 configuration of worker 0): ours 'C 0 2 remote-ip 127.0.0.1', theirs 'C 0 2 local-ip 127.0.0.1'
+  the same point code spelled differently (a false mismatch, CD-1): line 26, part C (cs7 configuration of worker 1): ours 'C 1 1 point-code 0.23.4', theirs 'C 1 1 point-code 188'
   workers swapped: line 4, part P (a-worker-pool): ours 'P worker 0 cs7-instance 0', theirs 'P worker 0 cs7-instance 1'
-  a command added to worker 0's asp: line 23, part C (cs7 configuration of worker 0): ours 'C 1 0 cs7 instance 1', theirs 'C 0 2 no shutdown'
+  a command added to worker 0's asp: line 25, part C (cs7 configuration of worker 0): ours 'C 1 0 cs7 instance 1', theirs 'C 0 2 no shutdown'
 N7: aworker_canon_compare()
   identical: 0
   a line missing: 2, line 2, part H (representation version): ours 'b', theirs '<missing>'

@@ -218,7 +218,10 @@ static void to_bsc_worker_state(unsigned int idx)
 		return;
 	if (aworker_ipc_enc_worker_state(g_s.ctx, &msg, idx, w->state, sw->att,
 					 sw->att != AWORKER_IPC_ATT_NONE ? sw->inc : w->starts,
-					 sw->att != AWORKER_IPC_ATT_NONE ? sw->session : 0) == 0)
+					 sw->att != AWORKER_IPC_ATT_NONE ? sw->session : 0,
+					 w->state == AWORKER_ST_READY && w->suspect ? AWORKER_IPC_HEALTH_SUSPECT
+					 : AWORKER_IPC_HEALTH_OK, OSMO_MIN(w->echo_misses, 255),
+					 (uint32_t)w->echo_ok_at) == 0)
 		conn_send(g_s.conn, msg, -1, NULL);
 }
 
@@ -409,10 +412,21 @@ static void session_rx_state(struct aworker *w, const struct aworker_ipc_msg *m)
 	}
 }
 
+/* Worker ECHO (S3-1): a worker attached to the session became SUSPECT or answers again; the BSC learns it in
+ * WORKER_STATE (SUP 9.2: "First miss: that worker is suspect: WORKER_STATE to the BSC"). */
+static void session_worker_health(struct aworker *w)
+{
+	struct sworker *sw = &g_s.w[w->idx];
+
+	if (session_live() && sw->att == AWORKER_IPC_ATT_ATTACHED && sw->session == g_s.id)
+		to_bsc_worker_state(w->idx);
+}
+
 static const struct aworker_pool_session_hooks session_hooks = {
 	.worker_ready = session_worker_ready,
 	.worker_lost = session_worker_lost,
 	.rx_state = session_rx_state,
+	.worker_health = session_worker_health,
 };
 
 /***********************************************************************
@@ -773,6 +787,13 @@ static void status(struct conn *op)
 		    info.starts, aworker_ipc_attach_state_name(sw->att));
 		if (sw->att != AWORKER_IPC_ATT_NONE)
 			ADD(" session %u", sw->session);
+		if (info.state == AWORKER_ST_READY) {
+			ADD(", liveness %s, %u ECHO(s) unanswered", info.suspect ? "SUSPECT" : "ok", info.echo_misses);
+			if (info.echo_ok_at)
+				ADD(", last ECHO answer %ld s ago", (long)(time(NULL) - info.echo_ok_at));
+			else
+				ADD(", no ECHO answered yet");
+		}
 		ADD("\n");
 	}
 #undef ADD

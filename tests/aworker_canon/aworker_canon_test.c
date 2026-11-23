@@ -248,7 +248,7 @@ static void test_n(void)
 	printf("N1: the reference document (Supervisor's reader)\n");
 	g_ref = build(SUPERVISOR, base, &g_ref_len);
 	printf("%s", g_ref);
-	CHECK(!strncmp(g_ref, "aworker-canonical-config 4\n", 27));
+	CHECK(!strncmp(g_ref, "aworker-canonical-config 5\n", 27));
 
 	printf("N2: the same configuration read by osmo-bsc's inline reader gives the same document\n");
 	same("BSC view", BSC, base);
@@ -256,7 +256,7 @@ static void test_n(void)
 	printf("N3: defaults are explicit: writing a default value changes nothing\n");
 	t = variant(" workers 2\n", " workers 2\n restart-delay 5\n startup-timeout 60\n session-echo-interval 2\n"
 		    " session-echo-misses 3\n max-restarts 5 window 300\n on-worker-failure restart\n"
-		    " detach-release-timeout-ms 2000\n mode legacy\n");
+		    " detach-release-timeout-ms 2000\n mode legacy\n echo-interval 2\n echo-misses 3\n");
 	same("all defaults written out", SUPERVISOR, t);
 	same("all defaults written out (BSC)", BSC, t);
 	talloc_free(t);
@@ -282,10 +282,16 @@ static void test_n(void)
 	differs("restart-delay 6", SUPERVISOR, t, 8, "part P");
 	talloc_free(t);
 	t = variant(" workers 2\n", " workers 2\n session-echo-interval 5\n");
-	differs("session-echo-interval 5", BSC, t, 13, "part P");
+	differs("session-echo-interval 5", BSC, t, 15, "part P");
+	talloc_free(t);
+	t = variant(" workers 2\n", " workers 2\n echo-interval 5\n");
+	differs("echo-interval 5 (worker ECHO, version 5)", SUPERVISOR, t, 13, "part P");
+	talloc_free(t);
+	t = variant(" workers 2\n", " workers 2\n echo-misses 4\n");
+	differs("echo-misses 4 (worker ECHO, version 5)", BSC, t, 14, "part P");
 	talloc_free(t);
 	t = variant(" workers 2\n", " workers 2\n detach-release-timeout-ms 0\n");
-	differs("detach-release-timeout-ms 0 (against the default 2000)", BSC, t, 15, "part P");
+	differs("detach-release-timeout-ms 0 (against the default 2000)", BSC, t, 17, "part P");
 	talloc_free(t);
 	t = variant(" workers 2\n", " mode supervisor\n workers 2\n");
 	differs("mode supervisor", BSC, t, 2, "part P");
@@ -295,13 +301,13 @@ static void test_n(void)
 	differs("supervisor-socket set", SUPERVISOR, t, 6, "part P");
 	talloc_free(t);
 	t = variant("  remote-ip 127.0.0.2\n", "  remote-ip 127.0.0.3\n");
-	differs("worker 1's remote-ip", BSC, t, 29, "part C (cs7 configuration of worker 1)");
+	differs("worker 1's remote-ip", BSC, t, 31, "part C (cs7 configuration of worker 1)");
 	talloc_free(t);
 	t = variant("  remote-ip 127.0.0.1\n  local-ip 127.0.0.1\n", "  local-ip 127.0.0.1\n  remote-ip 127.0.0.1\n");
-	differs("worker 0's commands reordered", SUPERVISOR, t, 19, "part C (cs7 configuration of worker 0)");
+	differs("worker 0's commands reordered", SUPERVISOR, t, 21, "part C (cs7 configuration of worker 0)");
 	talloc_free(t);
 	t = variant(" point-code 0.23.4\n", " point-code 188\n");
-	differs("the same point code spelled differently (a false mismatch, CD-1)", SUPERVISOR, t, 24,
+	differs("the same point code spelled differently (a false mismatch, CD-1)", SUPERVISOR, t, 26,
 		"part C (cs7 configuration of worker 1)");
 	talloc_free(t);
 	t = variant(" worker 0 cs7-instance 0\n worker 1 cs7-instance 1\n",
@@ -310,7 +316,7 @@ static void test_n(void)
 	talloc_free(t);
 	t = variant("  role asp\n  transport-role client\ncs7 instance 1\n",
 		    "  role asp\n  transport-role client\n  no shutdown\ncs7 instance 1\n");
-	differs("a command added to worker 0's asp", SUPERVISOR, t, 23, "part C (cs7 configuration of worker 0)");
+	differs("a command added to worker 0's asp", SUPERVISOR, t, 25, "part C (cs7 configuration of worker 0)");
 	talloc_free(t);
 
 	printf("N7: aworker_canon_compare()\n");

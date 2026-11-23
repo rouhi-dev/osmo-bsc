@@ -84,6 +84,9 @@ struct fake_worker {
 	uint16_t idx;
 	uint32_t tx_seq;		/* next sequence number we send */
 	uint32_t rx_seq;		/* sequence number we expect next */
+	/*! The real worker's link layer answers ECHO_REQ by itself; so does this one, unless a test (T13) handles
+	 * ECHO by hand. */
+	bool manual_echo;
 	/*! Receive buffer. A decoded message points its DATA view into the buffer it was decoded from, so the
 	 * buffer must outlive the struct aworker_ipc_msg the caller inspects -- exactly as the link keeps the
 	 * received record alive for the duration of its rx_cb. */
@@ -101,22 +104,33 @@ static void fw_send(struct fake_worker *fw, struct msgb *msg)
 	msgb_free(msg);
 }
 
-/* Receive one record, or return false if none is pending. */
+static void fw_send(struct fake_worker *fw, struct msgb *msg);
+
+/* Receive one record, or return false if none is pending. ECHO_REQ is answered here like the real link layer does
+ * (unless manual_echo). */
 static bool fw_recv(struct fake_worker *fw, struct aworker_ipc_msg *m)
 {
 	ssize_t len;
 	int rc;
 
-	len = recv(fw->fd, fw->rxbuf, sizeof(fw->rxbuf), MSG_DONTWAIT);
-	if (len <= 0)
-		return false;
-	rc = aworker_ipc_dec(m, fw->rxbuf, (size_t)len, AWORKER_IPC_ROLE_WORKER);
-	CHECK(rc == 0);
-	if (rc < 0)
-		return false;
-	CHECK(m->seq == fw->rx_seq);
-	fw->rx_seq++;
-	return true;
+	for (;;) {
+		len = recv(fw->fd, fw->rxbuf, sizeof(fw->rxbuf), MSG_DONTWAIT);
+		if (len <= 0)
+			return false;
+		rc = aworker_ipc_dec(m, fw->rxbuf, (size_t)len, AWORKER_IPC_ROLE_WORKER);
+		CHECK(rc == 0);
+		if (rc < 0)
+			return false;
+		CHECK(m->seq == fw->rx_seq);
+		fw->rx_seq++;
+		if (m->type == AWORKER_IPC_MT_ECHO_REQ && !fw->manual_echo) {
+			struct msgb *rsp;
+			OSMO_ASSERT(aworker_ipc_enc_echo(ctx, &rsp, true, m->u.echo_token) == 0);
+			fw_send(fw, rsp);
+			continue;
+		}
+		return true;
+	}
 }
 
 /* Receive the next record and check its type. */
@@ -1203,6 +1217,204 @@ static void test_t12_inline_ownership(void)
 	cfg->num_workers = 0;
 }
 
+/***********************************************************************
+ * T13: worker ECHO, liveness (2a-6, S3-1), on a fake clock
+ ***********************************************************************/
+
+static char g_cap[32768];
+
+static void cap_output(struct log_target *target, unsigned int level, const char *line)
+{
+	size_t n = strlen(g_cap);
+	snprintf(g_cap + n, sizeof(g_cap) - n, "%s", line);
+}
+
+/* Let ms pass on the timers' clock and the pool's monotonic clock, then run the event loop. */
+static void advance_ms(unsigned int ms)
+{
+	osmo_gettimeofday_override_add(ms / 1000, (ms % 1000) * 1000);
+	osmo_clock_override_add(CLOCK_MONOTONIC, ms / 1000, (ms % 1000) * 1000000);
+	pump();
+}
+
+static struct aworker_pool_worker_info winfo(unsigned int idx)
+{
+	struct aworker_pool_worker_info i = {};
+	CHECK(aworker_pool_worker_info(idx, &i) == 0);
+	return i;
+}
+
+/* The next record must be an ECHO_REQ; returns its token (0: none). */
+static uint32_t fw_echo_req(struct fake_worker *fw)
+{
+	struct aworker_ipc_msg m;
+	if (!fw_expect(fw, AWORKER_IPC_MT_ECHO_REQ, &m))
+		return 0;
+	return m.u.echo_token;
+}
+
+static void fw_echo_rsp(struct fake_worker *fw, uint32_t token)
+{
+	struct msgb *msg;
+	CHECK(aworker_ipc_enc_echo(ctx, &msg, true, token) == 0);
+	fw_send(fw, msg);
+	pump();
+}
+
+static void test_t13_worker_echo(void)
+{
+	const uint32_t cs0 = 0, cs1 = 1;
+	struct aworker_pool_worker_info i0, i1;
+	struct log_target *cap;
+	uint32_t t, t1;
+	unsigned int k;
+
+	printf("T13: worker ECHO (liveness), echo-interval %u s, echo-misses %u, on a fake clock\n",
+	       aworker_pool_cfg()->echo_interval, aworker_pool_cfg()->echo_misses);
+	CHECK(aworker_pool_cfg()->echo_interval == AWORKER_ECHO_INTERVAL_DEFAULT
+	      && aworker_pool_cfg()->echo_misses == AWORKER_ECHO_MISSES_DEFAULT);
+	cap = log_target_create();
+	OSMO_ASSERT(cap);
+	cap->output = cap_output;
+	log_set_all_filter(cap, 1);
+	log_set_category_filter(cap, DAWORKER, 1, LOGL_INFO);
+	log_add_target(cap);
+	g_cap[0] = '\0';
+
+	osmo_gettimeofday_override = true;
+	osmo_gettimeofday_override_time = (struct timeval){ .tv_sec = 1000000 };
+	osmo_clock_override_enable(CLOCK_MONOTONIC, true);
+	fixture_up();
+	fw[0].manual_echo = fw[1].manual_echo = true;
+	pump();
+	fw_hello(&fw[0]);
+	fw_hello(&fw[1]);
+	pump();
+
+	/* not READY yet: no ECHO (in 1 s steps: a single 5 s step would look like a stall of this process) */
+	for (k = 0; k < 5; k++)
+		advance_ms(1000);
+	CHECK(fw_idle(&fw[0]) && fw_idle(&fw[1]));
+	CHECK(winfo(0).state == AWORKER_ST_STARTING && !winfo(0).suspect);
+	printf("  STARTING (HELLO done, no CS7_INFO): no ECHO in 5 s\n");
+
+	fw_cs7_info(&fw[0], &cs0, 1);
+	fw_cs7_info(&fw[1], &cs1, 1);
+	pump();
+	CHECK(winfo(0).state == AWORKER_ST_READY && winfo(1).state == AWORKER_ST_READY);
+	i0 = winfo(0);
+	CHECK(!i0.suspect && i0.echo_misses == 0 && i0.echo_ok_at == 0);
+
+	/* the first ECHO one interval after READY, not before */
+	advance_ms(1900);
+	CHECK(fw_idle(&fw[0]) && fw_idle(&fw[1]));
+	advance_ms(100);
+	t = fw_echo_req(&fw[0]);
+	t1 = fw_echo_req(&fw[1]);
+	CHECK(t == 1 && t1 == 1);
+	printf("  READY: the first ECHO_REQ one echo-interval later (token %u), not before\n", t);
+	fw_echo_rsp(&fw[0], t);
+	fw_echo_rsp(&fw[1], t1);
+	i0 = winfo(0);
+	CHECK(!i0.suspect && i0.echo_misses == 0 && i0.echo_ok_at != 0);
+	printf("  the matching ECHO_RSP is recorded: last answer set, not SUSPECT, 0 misses\n");
+
+	/* worker 0 answers with a wrong and a stale token only: that is no answer */
+	advance_ms(2000);
+	t = fw_echo_req(&fw[0]);
+	t1 = fw_echo_req(&fw[1]);
+	CHECK(t == 2);
+	fw_echo_rsp(&fw[0], 99);
+	fw_echo_rsp(&fw[0], 1);
+	fw_echo_rsp(&fw[1], t1);
+	CHECK(winfo(0).state == AWORKER_ST_READY);
+	advance_ms(2000);
+	i0 = winfo(0);
+	i1 = winfo(1);
+	CHECK(i0.state == AWORKER_ST_READY && i0.suspect && i0.echo_misses == 1);
+	CHECK(i1.state == AWORKER_ST_READY && !i1.suspect && i1.echo_misses == 0);
+	CHECK(strstr(g_cap, "ECHO_RSP 99 ignored (not the outstanding ECHO)")
+	      && strstr(g_cap, "ECHO_RSP 1 ignored (not the outstanding ECHO)"));
+	printf("  a wrong token (99) and a stale one (1) do not count: the first miss makes worker 0 SUSPECT (still"
+	       " READY, 1 miss); worker 1 is not affected\n");
+
+	/* a valid answer ends SUSPECT and resets the count */
+	t = fw_echo_req(&fw[0]);
+	CHECK(t == 3);
+	fw_echo_rsp(&fw[0], t);
+	fw_echo_rsp(&fw[1], fw_echo_req(&fw[1]));
+	i0 = winfo(0);
+	CHECK(i0.state == AWORKER_ST_READY && !i0.suspect && i0.echo_misses == 0);
+	printf("  the answer to the outstanding ECHO (token %u) ends SUSPECT and resets the misses\n", t);
+
+	/* this process stalls (10 s without running its event loop) while worker 0's answer waits on the link: the late
+	 * tick does not count -- no SUSPECT -- and the answer is read right after it */
+	advance_ms(2000);
+	t = fw_echo_req(&fw[0]);
+	fw_echo_rsp(&fw[1], fw_echo_req(&fw[1]));
+	{
+		struct msgb *msg;
+		CHECK(aworker_ipc_enc_echo(ctx, &msg, true, t) == 0);
+		fw_send(&fw[0], msg);	/* answered at once, but not read yet: no pump() */
+	}
+	osmo_gettimeofday_override_add(10, 0);
+	osmo_clock_override_add(CLOCK_MONOTONIC, 10, 0);
+	g_cap[0] = '\0';
+	pump();
+	i0 = winfo(0);
+	CHECK(i0.state == AWORKER_ST_READY && !i0.suspect && i0.echo_misses == 0);
+	CHECK(strstr(g_cap, "ms late (this process was not running): not counted") != NULL);
+	CHECK(fw_idle(&fw[0]) && fw_idle(&fw[1]));
+	printf("  this process stalls 10 s with worker 0's answer unread: the late tick is not counted (no SUSPECT, no"
+	       " new ECHO), the answer is read\n");
+
+	/* worker 0 stops answering: SUSPECT at the first miss, lost at the third */
+	advance_ms(2000);
+	CHECK(fw_echo_req(&fw[0]) == t + 1);
+	fw_echo_rsp(&fw[1], fw_echo_req(&fw[1]));
+	for (k = 1; k <= 2; k++) {
+		advance_ms(2000);
+		i0 = winfo(0);
+		CHECK(i0.state == AWORKER_ST_READY && i0.suspect && i0.echo_misses == k);
+		CHECK(fw_echo_req(&fw[0]) == t + 1 + k);
+		fw_echo_rsp(&fw[1], fw_echo_req(&fw[1]));
+		printf("  unanswered tick %u: SUSPECT, %u miss(es), still READY, the next ECHO_REQ sent\n", k, k);
+	}
+	g_cap[0] = '\0';
+	advance_ms(2000);
+	i0 = winfo(0);
+	i1 = winfo(1);
+	CHECK(i0.state != AWORKER_ST_READY && !i0.suspect && i0.echo_misses == 0);
+	CHECK(strstr(g_cap, "worker lost (liveness)") != NULL);
+	CHECK(strstr(g_cap, "3 ECHO(s) in a row without an answer") != NULL);
+	CHECK(i1.state == AWORKER_ST_READY && !i1.suspect);
+	printf("  unanswered tick 3 (echo-misses): worker_lost(\"liveness\"): worker 0 %s, its ECHO state cleared;"
+	       " worker 1 READY\n", aworker_state_name(i0.state));
+
+	/* no timer of the lost worker is left: time goes on, only worker 1 is ECHOed */
+	fw_echo_rsp(&fw[1], fw_echo_req(&fw[1]));
+	g_cap[0] = '\0';
+	for (k = 0; k < 5; k++) {
+		advance_ms(2000);
+		fw_echo_rsp(&fw[1], fw_echo_req(&fw[1]));
+	}
+	CHECK(winfo(0).state == i0.state && !strstr(g_cap, "aworker 0") && !strstr(g_cap, "worker 0"));
+	CHECK(winfo(1).state == AWORKER_ST_READY && !winfo(1).suspect);
+	advance_ms(2000);
+	CHECK(fw_echo_req(&fw[1]) != 0);
+	printf("  10 s later: nothing more about worker 0 (its ECHO timer is gone); worker 1 still ECHOed\n");
+
+	/* shutdown with an ECHO outstanding: the timer goes with the pool (ASan / talloc check below) */
+	fixture_down();
+	advance_ms(10000);
+	CHECK(aworker_pool_worker_info(1, &i1) == -ENODEV);
+	printf("  pool stopped with an ECHO outstanding: no timer fires afterwards\n");
+
+	osmo_gettimeofday_override = false;
+	osmo_clock_override_enable(CLOCK_MONOTONIC, false);
+	log_target_destroy(cap);	/* unlinks it too */
+}
+
 int main(void)
 {
 	size_t blocks;
@@ -1236,6 +1448,7 @@ int main(void)
 	test_t10_expected_ownership();
 	test_t11_ownership_claims();
 	test_t12_inline_ownership();
+	test_t13_worker_echo();
 	if (!failures) {
 		char cmd[300];
 		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", t10_dir);

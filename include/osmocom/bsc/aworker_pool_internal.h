@@ -86,6 +86,18 @@ struct aworker {
 	/*! cs7 instances this worker reported in CS7_INFO. */
 	struct aworker_ipc_cs7_info cs7;
 	bool cs7_reported;
+
+	/* Liveness, worker ECHO (2a-6, S3-1). Pool owner: echo_timer runs only while the worker is READY; it is
+	 * deleted on every way out of READY (worker_lost(), aworker_pool_stop()). Client pool (supervisor mode): set
+	 * from the Supervisor's WORKER_STATE, no timer. */
+	struct osmo_timer_list echo_timer;
+	uint32_t echo_token;			/*!< token of the last ECHO_REQ sent */
+	bool echo_outstanding;			/*!< ... and it has not been answered yet */
+	unsigned int echo_misses;		/*!< consecutive unanswered ECHOs */
+	bool suspect;				/*!< READY, the last ECHO unanswered (from the first miss on) */
+	time_t echo_ok_at;			/*!< wall clock of the last answer; 0: none from this process yet */
+	struct timespec echo_ok_mono;		/*!< ... CLOCK_MONOTONIC of it (pool owner only) */
+	struct timespec echo_sched;		/*!< when echo_timer was last scheduled (CLOCK_MONOTONIC) */
 };
 
 /* Which worker is expected to own which cs7 instance, read from the worker config files with the worker's own rule
@@ -192,6 +204,8 @@ struct aworker_pool_session_hooks {
 	void (*worker_lost)(struct aworker *w);
 	/*! STATE received from a worker. */
 	void (*rx_state)(struct aworker *w, const struct aworker_ipc_msg *m);
+	/*! A READY worker became SUSPECT, or answered again (worker ECHO). */
+	void (*worker_health)(struct aworker *w);
 };
 void aworker_pool_set_session_hooks(const struct aworker_pool_session_hooks *hooks);
 
@@ -206,3 +220,7 @@ void aworker_pool_client_worker_up(unsigned int idx, uint64_t boot_nonce, uint32
 /*! WORKER_DOWN, or the session's end: the worker is not reachable any more (its users become unavailable). */
 void aworker_pool_client_worker_down(unsigned int idx, const char *why);
 void aworker_pool_client_all_down(const char *why);
+/*! WORKER_STATE: the Supervisor's view of worker idx's liveness (incarnation inc); ignored unless that incarnation is
+ * the one this pool uses. */
+void aworker_pool_client_worker_health(unsigned int idx, uint32_t inc, bool suspect, unsigned int echo_misses,
+				       time_t echo_ok_at);

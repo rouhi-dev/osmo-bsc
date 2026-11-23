@@ -276,6 +276,30 @@ DEFUN_ATTR(cfg_aworker_no_supervisor_socket, cfg_aworker_no_supervisor_socket_cm
 	return CMD_SUCCESS;
 }
 
+DEFUN_ATTR(cfg_aworker_echo_interval, cfg_aworker_echo_interval_cmd,
+	   "echo-interval <1-3600>",
+	   "Seconds between the ECHO requests the pool owner (osmo-bsc in legacy mode, bsc-aworker in supervisor"
+	   " mode) sends every READY worker on its control link (worker liveness)\n"
+	   "Seconds (default 2)\n",
+	   CMD_ATTR_IMMEDIATE)
+{
+	aworker_pool_cfg()->echo_interval = atoi(argv[0]);
+	AWORKER_RESTART_NOTE(vty);
+	return CMD_SUCCESS;
+}
+
+DEFUN_ATTR(cfg_aworker_echo_misses, cfg_aworker_echo_misses_cmd,
+	   "echo-misses <1-100>",
+	   "Consecutive unanswered worker ECHO requests after which a worker is lost and handled by the failure"
+	   " policy (it is SUSPECT from the first)\n"
+	   "Number (default 3)\n",
+	   CMD_ATTR_IMMEDIATE)
+{
+	aworker_pool_cfg()->echo_misses = atoi(argv[0]);
+	AWORKER_RESTART_NOTE(vty);
+	return CMD_SUCCESS;
+}
+
 DEFUN_ATTR(cfg_aworker_session_echo_interval, cfg_aworker_session_echo_interval_cmd,
 	   "session-echo-interval <1-3600>",
 	   "Seconds between the Supervisor's ECHO requests to an attached BSC (session health; never affects the"
@@ -356,6 +380,8 @@ static int config_write_aworker_pool(struct vty *vty)
 		   || cfg->max_restarts != AWORKER_MAX_RESTARTS_DEFAULT
 		   || cfg->restart_window != AWORKER_RESTART_WINDOW_DEFAULT
 		   || cfg->on_failure != AWORKER_FAILURE_RESTART
+		   || cfg->echo_interval != AWORKER_ECHO_INTERVAL_DEFAULT
+		   || cfg->echo_misses != AWORKER_ECHO_MISSES_DEFAULT
 		   || cfg->mode != AWORKER_MODE_LEGACY
 		   || cfg->supervisor_socket
 		   || cfg->session_echo_interval != AWORKER_SESSION_ECHO_INTERVAL_DEFAULT
@@ -392,6 +418,10 @@ static int config_write_aworker_pool(struct vty *vty)
 	if (cfg->on_failure != AWORKER_FAILURE_RESTART)
 		vty_out(vty, " on-worker-failure %s%s",
 			get_value_string(aworker_failure_policy_names, cfg->on_failure), VTY_NEWLINE);
+	if (cfg->echo_interval != AWORKER_ECHO_INTERVAL_DEFAULT)
+		vty_out(vty, " echo-interval %u%s", cfg->echo_interval, VTY_NEWLINE);
+	if (cfg->echo_misses != AWORKER_ECHO_MISSES_DEFAULT)
+		vty_out(vty, " echo-misses %u%s", cfg->echo_misses, VTY_NEWLINE);
 	if (cfg->supervisor_socket)
 		vty_out(vty, " supervisor-socket %s%s", cfg->supervisor_socket, VTY_NEWLINE);
 	if (cfg->session_echo_interval != AWORKER_SESSION_ECHO_INTERVAL_DEFAULT)
@@ -467,6 +497,8 @@ void aworker_pool_vty_init(void *ctx)
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_stable_time_cmd);
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_max_restarts_cmd);
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_on_failure_cmd);
+	install_element(AWORKER_POOL_NODE, &cfg_aworker_echo_interval_cmd);
+	install_element(AWORKER_POOL_NODE, &cfg_aworker_echo_misses_cmd);
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_supervisor_socket_cmd);
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_no_supervisor_socket_cmd);
 	install_element(AWORKER_POOL_NODE, &cfg_aworker_session_echo_interval_cmd);

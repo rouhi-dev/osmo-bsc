@@ -3263,6 +3263,122 @@ static void test_p30_model_vs_cfg(char **argv)
  * main
  ***********************************************************************/
 
+/***********************************************************************
+ * P31: a hung worker (worker ECHO, 2a-6, S3-1), legacy mode
+ ***********************************************************************/
+
+struct p31_watch {
+	pid_t pid0, pid1;
+	bool w1_suspect, w1_changed;
+	bool w0_suspect_seen;
+	unsigned long t_stop, t_suspect, t_lost;
+};
+
+static void p31_observe(struct p31_watch *w)
+{
+	struct aworker_pool_worker_info i0 = winfo(0), i1 = winfo(1);
+
+	if (i1.suspect)
+		w->w1_suspect = true;
+	if (i1.pid != w->pid1 || i1.state != AWORKER_ST_READY)
+		w->w1_changed = true;
+	if (!w->t_suspect && i0.suspect) {
+		w->t_suspect = now_ms();
+		w->w0_suspect_seen = i0.state == AWORKER_ST_READY && i0.pid == w->pid0 && i0.echo_misses == 1;
+	}
+	if (!w->t_lost && (i0.state != AWORKER_ST_READY || i0.pid != w->pid0))
+		w->t_lost = now_ms();
+}
+
+static bool p31_suspect(void *data)
+{
+	struct p31_watch *w = data;
+	p31_observe(w);
+	return w->t_suspect != 0;
+}
+
+static bool p31_lost(void *data)
+{
+	struct p31_watch *w = data;
+	p31_observe(w);
+	return w->t_lost != 0;
+}
+
+static bool p31_replaced(void *data)
+{
+	struct p31_watch *w = data;
+	struct aworker_pool_worker_info i0;
+	p31_observe(w);
+	i0 = winfo(0);
+	return i0.state == AWORKER_ST_READY && i0.pid != w->pid0 && i0.pid > 0;
+}
+
+static bool p31_answered(void *data)
+{
+	return winfo(0).echo_ok_at && winfo(1).echo_ok_at;
+}
+
+static void test_p31_hung_worker(char **argv)
+{
+	const char *files[2];
+	struct p31_watch watch = {};
+	unsigned long hb_before, d_suspect, d_lost;
+	unsigned int starts0;
+	pid_t last0, last1;
+
+	printf("P31: a hung worker (SIGSTOP) is found by worker ECHO: SUSPECT, then lost (liveness) and replaced\n");
+	files[0] = worker_cfg(0, 0, NULL);
+	files[1] = worker_cfg(1, 1, NULL);
+	pool_configure(2, files);
+	CHECK(aworker_pool_cfg()->echo_interval == AWORKER_ECHO_INTERVAL_DEFAULT
+	      && aworker_pool_cfg()->echo_misses == AWORKER_ECHO_MISSES_DEFAULT);
+	aworker_pool_set_exec(argv[0], 1, argv);
+	CHECK(aworker_pool_start(ctx) == 0);
+	CHECK(run_until(all_ready, NULL, 10000));
+	CHECK(run_until(p31_answered, NULL, 5000));
+	CHECK(!winfo(0).suspect && !winfo(1).suspect);
+	printf("  two real workers (legacy argv, --aworker-config FILE) READY; both answer the pool's ECHOs\n");
+
+	watch.pid0 = winfo(0).pid;
+	watch.pid1 = winfo(1).pid;
+	starts0 = winfo(0).starts;
+	hb_before = read_heartbeat(1);
+	tick_reset();
+	watch.t_stop = now_ms();
+	kill(watch.pid0, SIGSTOP);
+
+	CHECK(run_until(p31_suspect, &watch, 6000));
+	d_suspect = watch.t_suspect - watch.t_stop;
+	CHECK(watch.w0_suspect_seen);
+	printf("  worker 0 SUSPECT (still READY, same process, 1 miss) %s after it stopped\n",
+	       d_suspect >= 1900 && d_suspect <= 4500 ? "2-4 s" : "NOT 2-4 s");
+	CHECK(d_suspect >= 1900 && d_suspect <= 4500);
+
+	CHECK(run_until(p31_lost, &watch, 9000));
+	d_lost = watch.t_lost - watch.t_stop;
+	printf("  worker 0 lost (liveness) %s after it stopped\n", d_lost >= 5900 && d_lost <= 8500 ? "6-8 s" : "NOT 6-8 s");
+	CHECK(d_lost >= 5900 && d_lost <= 8500);
+
+	CHECK(run_until(p31_replaced, &watch, 10000));
+	CHECK(pid_gone(watch.pid0));
+	CHECK(winfo(0).starts == starts0 + 1 && !winfo(0).suspect && winfo(0).echo_misses == 0);
+	printf("  the stopped process was killed and collected; a new process (start %u) is READY, not SUSPECT\n",
+	       winfo(0).starts);
+	CHECK(!watch.w1_suspect && !watch.w1_changed && winfo(1).pid == watch.pid1);
+	CHECK(read_heartbeat(1) > hb_before);
+	printf("  worker 1: same process, READY throughout, never SUSPECT, its event loop kept running\n");
+	CHECK(tick_max_gap < 400);
+	if (tick_max_gap >= 400)
+		printf("  (longest event loop gap %lu ms)\n", tick_max_gap);
+	printf("  the main event loop was never blocked\n");
+
+	last0 = winfo(0).pid;
+	last1 = winfo(1).pid;
+	aworker_pool_stop();
+	CHECK(pid_gone(last0) && pid_gone(last1));
+	printf("  pool stopped: every worker collected\n");
+}
+
 int main(int argc, char **argv)
 {
 	int i;
@@ -3316,6 +3432,7 @@ int main(int argc, char **argv)
 	test_p28_no_fallback(argv);
 	test_p29_fallback_tamper(argv);
 	test_p30_model_vs_cfg(argv);
+	test_p31_hung_worker(argv);
 
 	if (!failures) {
 		char cmd[PATH_MAX + 16];

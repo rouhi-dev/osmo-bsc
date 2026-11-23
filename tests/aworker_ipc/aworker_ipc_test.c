@@ -937,7 +937,8 @@ static int reencode(const struct aworker_ipc_msg *m, struct msgb **out)
 	case AWORKER_IPC_MT_WORKER_STATE:
 		rc = aworker_ipc_enc_worker_state(ctx, out, u->worker_state.worker_idx, u->worker_state.pool_state,
 						  u->worker_state.attach, u->worker_state.incarnation,
-						  u->worker_state.session_id);
+						  u->worker_state.session_id, u->worker_state.health,
+						  u->worker_state.echo_misses, u->worker_state.echo_ok_at);
 		break;
 	case AWORKER_IPC_MT_OP_REQUEST:
 		rc = aworker_ipc_enc_op_request(ctx, out, u->op_request.op, u->op_request.arg);
@@ -2541,7 +2542,8 @@ static void test_s1_s7_session(void)
 	rec_from(&all[n_all++], msg);
 	CHECK(aworker_ipc_enc_worker_down(ctx, &msg, 1, AWORKER_IPC_DOWN_LOST, 4, 7) == 0);
 	rec_from(&all[n_all++], msg);
-	CHECK(aworker_ipc_enc_worker_state(ctx, &msg, 1, 2, AWORKER_IPC_ATT_ATTACHED, 4, 7) == 0);
+	CHECK(aworker_ipc_enc_worker_state(ctx, &msg, 1, 2, AWORKER_IPC_ATT_ATTACHED, 4, 7, AWORKER_IPC_HEALTH_SUSPECT, 2,
+					   1795000000) == 0);
 	rec_from(&all[n_all++], msg);
 	CHECK(aworker_ipc_enc_op_request(ctx, &msg, AWORKER_IPC_OP_RESET_WORKER, 15) == 0);
 	rec_from(&all[n_all++], msg);
@@ -2579,7 +2581,22 @@ static void test_s1_s7_session(void)
 	CHECK(dec_as(&m, &all[6], AWORKER_IPC_ROLE_CLIENT) == 0 && m.u.worker_down.reason == AWORKER_IPC_DOWN_LOST
 	      && m.u.worker_down.incarnation == 4);
 	CHECK(dec_as(&m, &all[7], AWORKER_IPC_ROLE_CLIENT) == 0 && m.u.worker_state.pool_state == 2
-	      && m.u.worker_state.attach == AWORKER_IPC_ATT_ATTACHED);
+	      && m.u.worker_state.attach == AWORKER_IPC_ATT_ATTACHED && m.u.worker_state.incarnation == 4
+	      && m.u.worker_state.session_id == 7 && m.u.worker_state.health == AWORKER_IPC_HEALTH_SUSPECT
+	      && m.u.worker_state.echo_misses == 2 && m.u.worker_state.echo_ok_at == 1795000000);
+	{
+		/* S3-1 (minor 1): WORKER_STATE's liveness fields: health > SUSPECT and a non-zero reserved field are
+		 * refused; the record is 36 octets */
+		struct rec t = all[7];
+		CHECK(t.len == AWORKER_IPC_HDR_LEN + 20);
+		t.b[AWORKER_IPC_HDR_LEN + 12] = 2;
+		CHECK(dec_as(&m, &t, AWORKER_IPC_ROLE_CLIENT) == -AWORKER_IPC_ERR_BAD_VALUE);
+		t = all[7];
+		t.b[AWORKER_IPC_HDR_LEN + 15] = 1;
+		CHECK(dec_as(&m, &t, AWORKER_IPC_ROLE_CLIENT) == -AWORKER_IPC_ERR_BAD_RESERVED);
+		printf("  S1 WORKER_STATE liveness (minor 1): health SUSPECT, misses, last answer; bad health and reserved"
+		       " refused\n");
+	}
 	CHECK(dec_as(&m, &all[8], AWORKER_IPC_ROLE_SUPERVISOR) == 0 && m.u.op_request.op == AWORKER_IPC_OP_RESET_WORKER
 	      && m.u.op_request.arg == 15);
 	CHECK(dec_as(&m, &all[9], AWORKER_IPC_ROLE_CLIENT) == 0 && m.u.op_result.rc == -16 && m.text.len == 16);
@@ -2621,8 +2638,9 @@ static void test_s1_s7_session(void)
 	CHECK(aworker_ipc_enc_worker_up(ctx, &msg, 0, 0, 1, &cs7) == -EINVAL);
 	CHECK(aworker_ipc_enc_worker_up(ctx, &msg, 0, 1, 0, &cs7) == -EINVAL);
 	CHECK(aworker_ipc_enc_worker_down(ctx, &msg, 0, 4, 1, 1) == -EINVAL);
-	CHECK(aworker_ipc_enc_worker_state(ctx, &msg, 0, 6, 0, 0, 0) == -EINVAL);
-	CHECK(aworker_ipc_enc_worker_state(ctx, &msg, 0, 0, 5, 0, 0) == -EINVAL);
+	CHECK(aworker_ipc_enc_worker_state(ctx, &msg, 0, 6, 0, 0, 0, 0, 0, 0) == -EINVAL);
+	CHECK(aworker_ipc_enc_worker_state(ctx, &msg, 0, 0, 5, 0, 0, 0, 0, 0) == -EINVAL);
+	CHECK(aworker_ipc_enc_worker_state(ctx, &msg, 0, 0, 0, 0, 0, 2, 0, 0) == -EINVAL);
 	CHECK(aworker_ipc_enc_op_request(ctx, &msg, AWORKER_IPC_OP_STATUS, 1) == -EINVAL);
 	CHECK(aworker_ipc_enc_op_request(ctx, &msg, AWORKER_IPC_OP_RESET_WORKER, 16) == -EINVAL);
 	CHECK(aworker_ipc_enc_op_request(ctx, &msg, 5, 0) == -EINVAL);
@@ -2799,7 +2817,7 @@ static void test_s7_sweep(void)
 	SEED(aworker_ipc_enc_session_close(ctx, &msg, AWORKER_IPC_CC_NORMAL));
 	SEED(aworker_ipc_enc_worker_up(ctx, &msg, 0, 1, 7, &cs7));
 	SEED(aworker_ipc_enc_worker_down(ctx, &msg, 0, AWORKER_IPC_DOWN_DETACHED, 1, 7));
-	SEED(aworker_ipc_enc_worker_state(ctx, &msg, 0, 5, 0, 1, 7));
+	SEED(aworker_ipc_enc_worker_state(ctx, &msg, 0, 5, 0, 1, 7, AWORKER_IPC_HEALTH_OK, 0, 0));
 	SEED(aworker_ipc_enc_op_request(ctx, &msg, AWORKER_IPC_OP_FENCE_SESSION, 0));
 	SEED(aworker_ipc_enc_op_result(ctx, &msg, AWORKER_IPC_OP_STATUS, 0, "session 7 ACTIVE\nworker 0 READY\n"));
 #undef SEED

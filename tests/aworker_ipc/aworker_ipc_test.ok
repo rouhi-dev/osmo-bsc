@@ -31,7 +31,7 @@ C2: worker->main round trips and rebuilt primitives
 C3: golden vectors
   HELLO main idx=3 (57):
     41 57 02 01 00 00 00 29 00 00 00 01 00 00 00 00 01 00 00 03 10 00 08 00 01 02 03 04 08 6f 73 6d
-    6f 2d 62 73 63 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    6f 2d 62 73 63 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
   TX_DATA (25):
     41 57 02 23 00 00 00 09 00 00 00 02 0a 0b 0c 0d 00 ab cd ef 00 03 01 02 03
   TX_DISCONN (97):
@@ -122,7 +122,7 @@ C5/C8/C9: malformed records
   GOODBYE reason 2: bad-value
   USER_BIND_RESULT 4: bad-value
 C6: mutation sweep
-  200000 mutated records: 38165 accepted (201 of them a HELLO of a higher minor version), 161835 rejected, 0 not canonical
+  200000 mutated records: 38155 accepted (264 of them a HELLO of a higher minor version), 161845 rejected, 0 not canonical
 C10: libosmo-sigtran per-operation data limits
   TX_UNITDATA: max 1139; 1139: 0, 1140: -EMSGSIZE
   TX_CONN_REQ: max 255; 255: 0, 256: -EMSGSIZE
@@ -245,8 +245,8 @@ L14-L19: send failures injected below osmo_io
   worker closed 1 time(s): peer-eof, err=0, last_written_seq=1, last_queued_seq=1
   L19: fault injection active: yes
 V1-V6: protocol 2.0: versions and the identity in HELLO
-  V1 HELLO 2.0: boot nonce 0123456789abcdef, incarnation 7, session 3 decoded as sent
-  V2 HELLO of minor 1 with 4 more octets: accepted, the octets ignored
+  V1 HELLO 2.1: boot nonce 0123456789abcdef, incarnation 7, session 3 decoded as sent
+  V2 HELLO of minor 2 with 4 more octets: accepted, the octets ignored
   V3 HELLO of the own minor with 4 more octets: trailing-data
   V4 HELLO extension reserved u8 = 1: bad-reserved
   V4 HELLO extension reserved u16 = 1: bad-reserved
@@ -322,6 +322,7 @@ S1-S7: the session protocol (S2-5)
   S1 WORKER_STATE    class session  fds 0, decoded by client
   S1 OP_REQUEST      class session  fds 0, decoded by supervisor
   S1 OP_RESULT       class session  fds 0, decoded by client
+  S1 WORKER_STATE liveness (minor 1): health SUSPECT, misses, last answer; bad health and reserved refused
   S1 every field as encoded; TEXT carries '\n'
   S1 STATE carries the detach report (users unbound, confirmed, unconfirmed, not issued, pending CC, refused incoming, transport down, refused new, dropped connectionless, window)
   S2 OP_RESULT with a TEXT of 3801 octets: bad-string
@@ -348,6 +349,6 @@ S5-S6: a session link (Supervisor <-> client)
   S6 client against a worker: incompatible / incompatible
   S6 STATE travels on a control link; SESSION_CLOSE is refused there
 S7: mutation sweep of the session records
-  100000 mutated records: 9773 accepted, 90227 rejected, 0 not canonical
+  100000 mutated records: 9886 accepted, 90114 rejected, 0 not canonical
 talloc blocks at the end: unchanged
 PASSED

@@ -15,8 +15,9 @@ below). Baseline: `a-worker-pool` at `e54578f2c` (Phase 1).
 > §14.6), S2-4 (IPC 2.0, §14.7) and S2-5 (sessions, §14.8) are accepted. S2-6, the detached worker's release of its
 > SCCP connections with D-S9 decided (2 s), is complete (§14.9). S2-7, osmo-bsc's session client (`mode
 > supervisor`), is complete (§14.10). S2-8, the final fault-tolerance validation (§13.5 in three consecutive runs, session
-> health, fencing, races, recovery times), is done with the real binaries and needed no code change (§14.11). The
-> executable name is `bsc-aworker` (decision B3).
+> health, fencing, races, recovery times), is done with the real binaries and needed no code change (§14.11). **S3-1
+> (2026-11-23):** worker ECHO (2a-6), resumed after S7 as §13.6 provides, is implemented and verified in both modes
+> (§14.12). The executable name is `bsc-aworker` (decision B3).
 
 ## 0. Approved decisions this plan implements
 
@@ -565,12 +566,13 @@ default is now 60 s; an explicit `startup-timeout` still replaces it. The manual
   record in §14.10. Local, not pushed.
 * **S2-8** (final fault-tolerance validation): verification only, no code change; record in §14.11. Local, not
   pushed.
+* **S3-1** (2a-6 worker ECHO, both modes): implemented and verified; record in §14.12. Local, not pushed.
 * **Commits:** `15c749359` "aworker: implement shared config and worker snapshots" (S1, S2-1 and S2-2 steps 1–6),
   `5f4483f0c` "aworker: integrate snapshots with pool workers" (step 7), `b4d890241` "aworker: record the config path
   in inline mode (D-8)" (step 8). The first one combines several subphases, against the "one change per commit" rule of
   §13.1, by the project owner's decision: they share files and dependencies, and a split commit would not build.
   Pushed to `origin` on 2026-11-17 (`e54578f2c..b4d890241`, together with the 2a-1 … 2a-5 commits). The later commits
-  (S2-2 steps 9–10, S2-3, S2-4, S2-5) were pushed on 2026-11-19; S2-6, S2-7 and S2-8 are local.
+  (S2-2 steps 9–10, S2-3, S2-4, S2-5) were pushed on 2026-11-19; S2-6, S2-7, S2-8 and S3-1 are local.
 
 ## 13. Revised plan: standalone Supervisor (S1 closed; S2 in progress, see §12 and §14)
 
@@ -718,7 +720,8 @@ Also in every run:
   (before S2-1/S2-2); D-S10 before S2-3; the canonical document scope (CD-1), D-S12 and N5 before S2-5; D-S9 before
   S2-6 sign-off.
 * **Not needed for the MVP:** D-S7.
-* **2a-6 onwards resumes only after S7 has passed.** Ownership then follows SUP §14.4 and §9.2:
+* **2a-6 onwards resumes only after S7 has passed.** (S7 passed with S2-8; 2a-6 is done as S3-1, §14.12; 2a-7
+  onwards not started.) Ownership then follows SUP §14.4 and §9.2:
   * 2a-6 ECHO in Supervisor ↔ worker;
   * 2a-7 in both;
   * 2a-8 status split;
@@ -1527,7 +1530,7 @@ All times are on loopback in one host. The last two rows measure the virtual rad
   over TCP).
 
 *Unverified (stated, not assumed):*
-* **Worker ECHO (2a-6):** gated; so "worker ECHO loss affects only that worker" is not implemented or tested. Worker
+* **Worker ECHO (2a-6):** (as of S2-8; implemented since in S3-1, §14.12) gated; so "worker ECHO loss affects only that worker" is not implemented or tested. Worker
   loss is detected by process exit and control-link EOF only; a hung but living worker is not detected.
 * **AS-PENDING at detach (S2-6 T2):** not reproduced.
 * **Vendor MSCs:** handling of UDTS/CREF not shown (D6); only osmo-msc was used.
@@ -1559,4 +1562,148 @@ All times are on loopback in one host. The last two rows measure the virtual rad
 * **Harnesses:** `run_e2e.py`, `vtyrun.py`, `real_s22.py` and `real_s27.py` were unchanged by the runs (hashes).
 * **Interruption:** the first attempt was cut off by a host restart after the builds and the normal `make check`. Its
   partial output is kept as `*.interrupted-2026-11-22`; the run was repeated on the same builds.
+
+### 14.12 S3-1 record: worker ECHO liveness (2a-6), both modes
+
+**Why.** A worker that hangs but stays alive (stopped, deadlocked, spinning) closes no socket and does not exit. The
+kernel even keeps its SCTP association ESTABLISHED, so its ASP stays ACTIVE. A probe on the S2-8 code (evidence
+`s2-8/probe-hung-worker`) left a SIGSTOPped worker READY and attached for 84 s, BSSMAP CONNECTED, with no log line,
+while SMS through its MSC failed. 2a-6 (plan §3, §11 item 1; SUP §9.2) is the approved remedy. §13.6 deferred it
+until after S7, which S2-8 passed.
+
+**Decisions (user, 2026-11-23):**
+* **First miss:** the worker is SUSPECT, recorded in the worker model for the selection of 2b. It is shown in the
+  Supervisor's STATUS and in osmo-bsc's `show a-worker-pool`, with the last answered ECHO, and it is not terminated.
+* **Threshold:** at `echo-misses` misses in a row, `worker_lost(w, "liveness")` (the existing path).
+* **Both modes:** legacy and supervisor; the legacy CLI, configuration and `--aworker-config FILE` contract are
+  unchanged.
+* **Keys:** `echo-interval` (default 2) and `echo-misses` (default 3), written only when not default.
+* **Canonical document:** version 5; strict version and configuration mismatch rejection, no fallback.
+
+**As implemented (`aworker_pool.c`, the pool owner; the same code in osmo-bsc legacy mode and in `bsc-aworker`):**
+* **Sending:** only while a worker is READY. Every `echo-interval` the pool owner sends ECHO_REQ (token + 1) on the
+  worker's control link. The worker's link layer answers it from the worker's own event loop (`aworker_ipc_link.c`,
+  unchanged), so a hung loop does not answer.
+* **Answers:** only an ECHO_RSP carrying the token of the outstanding ECHO counts; wrong or stale tokens are logged
+  and ignored. A valid answer resets the misses, records the time, and ends SUSPECT.
+* **Misses:** a tick that finds the outstanding ECHO unanswered is a miss. The first makes the worker SUSPECT (it
+  stays READY and its users stay bound); `echo-misses` in a row call `worker_lost(w, "liveness")`.
+* **After the loss:** termination (SIGTERM, then SIGKILL after the grace period, which a stopped process needs),
+  collection, then the failure policy. There is no second termination mechanism.
+* **Stall rule:** a tick more than half an interval late means the pool owner itself did not run (stopped, or its event
+  loop blocked). libosmocore runs due timers before it reads descriptors, so the worker's answer may still be unread;
+  such a tick is not counted, and the answer is read right after it. The pool owner's own stall therefore never blames
+  a worker; a hang that coincides with it is found one interval later.
+* **Timer lifecycle:** started at READY. Deleted, with the pending state cleared, on every way out of READY
+  (`worker_lost()`) and at `aworker_pool_stop()` before the GOODBYE flush. A worker that is exiting after GOODBYE is
+  never ECHOed. STARTING has its startup timeout and is never ECHOed.
+* **Client pool:** osmo-bsc in supervisor mode has no control link and never ECHOes.
+
+**Supervisor mode:**
+* **IPC 2.1 (minor 1):** WORKER_STATE carries `health` (ok or SUSPECT), `echo_misses` and `echo_ok_at`.
+* **When it is sent:** the Supervisor sends WORKER_STATE to the attached BSC when a worker is attached (as before), and
+  now also when it becomes SUSPECT or answers again (SUP §9.2 "WORKER_STATE to the BSC").
+* **osmo-bsc's view:** osmo-bsc stores that in its client pool's worker model and shows it in `show a-worker-pool`.
+  Loss reaches the BSC as before: WORKER_DOWN(lost), then WORKER_UP for the replacement.
+* **STATUS:** each READY worker line ends with `liveness ok|SUSPECT, N ECHO(s) unanswered, last ECHO answer N s ago`.
+
+**Canonical document version 5:** `P echo-interval S` and `P echo-misses N` after `P on-worker-failure` (P writes
+every value explicitly, CD-1). A BSC and a Supervisor of different versions refuse each other: config mismatch at line
+1, the H line. This is intended.
+
+**Tests:**
+* **`aworker_pool` T13** (scripted workers on a fake clock; the fake worker now answers ECHO_REQ like the real link
+  layer, unless a test handles ECHO by hand):
+  * no ECHO before READY;
+  * the first ECHO one interval after READY;
+  * a matching answer is recorded; wrong (99) and stale (1) tokens do not count;
+  * SUSPECT at the first miss, ended by a valid answer, which also resets the misses;
+  * a 10 s stall of the pool owner with the answer unread is not counted;
+  * misses 1, 2 SUSPECT and READY, miss 3 calls `worker_lost("liveness")` (checked in the log) and clears the ECHO
+    state; the other worker is unaffected;
+  * no timer of the lost worker afterwards, and none after `aworker_pool_stop()` with an ECHO outstanding;
+  * talloc unchanged.
+* **`aworker_proc` P31 (legacy mode):** real worker processes started with the legacy argv (`--aworker-config FILE`).
+  One is SIGSTOPped: SUSPECT 2–4 s and lost 6–8 s after the stop, killed and collected, replaced (start 2, READY, not
+  SUSPECT). The other process kept running, never SUSPECT; the main event loop gap stayed under 400 ms.
+* **`aworker_session` X10b (supervisor mode):** the real `bsc-aworker` with real workers and a scripted BSC. Worker 1
+  SIGSTOPped: WORKER_STATE SUSPECT 2–4 s after the stop, shown in STATUS; WORKER_DOWN(lost) 6–8 s after; the process
+  killed and collected; WORKER_UP for the replacement (incarnation + 1), attached. Worker 0 unchanged, never SUSPECT;
+  the session ACTIVE, never UNRESPONSIVE.
+* **Other unit tests:**
+  * `aworker_ipc`: WORKER_STATE 2.1 round trip; a bad health value and a non-zero reserved field are refused.
+  * `aworker_canon`: version 5; `echo-interval` and `echo-misses` mismatches found at lines 13 and 14.
+  * `aworker_pool.vty`: the ranges, non-default values written, defaults not written.
+  * `aworker_session` STATUS goldens: the liveness field (timing-dependent text normalized).
+* **`real_s28.py --scenario liveness`:** the real Osmocom stack in the network namespace. The worker carrying the
+  subscriber's MSC link is SIGSTOPped. Measured, normal / ASan, seconds after the stop:
+
+| Event | Normal | ASan |
+|---|---|---|
+| SUSPECT (Supervisor log; BSC `show a-worker-pool` and log via WORKER_STATE) | 3.26 | 3.28 |
+| `worker_lost("liveness")`; the BSC sees WORKER_DOWN | 7.26 | 7.28 |
+| process collected, failure policy applied (SIGKILL after the 1 s grace) | 8.31 | 8.33 |
+| replacement attached (incarnation 2; the test configuration's `restart-delay 20`) | 28.4 | 28.4 |
+| BSSMAP CONNECTED on both links again | 30.3 | 30.4 |
+| SMS round trip through the recovered link (includes the phone's return) | 49.8 | 48.5 |
+
+  The liveness scenario also checked:
+  * the session stayed ACTIVE, never UNRESPONSIVE;
+  * the other worker kept its PID, incarnation and SCTP association and never missed an ECHO;
+  * 4 ASPs ACTIVE again;
+  * a stopped BSC (12 s, session UNRESPONSIVE) made no worker SUSPECT or lost;
+  * exactly one liveness loss in the run.
+
+  **No false kills:** in the acceptance, stress (20 cycles) and health scenarios, on both builds, no worker was lost to
+  liveness or made SUSPECT. The health scenario stops the BSC and the Supervisor itself (the stall rule).
+
+**Gate** (dev builds of the S3-1 tree, normal and ASan; evidence `s3-1/gate1`):
+
+| Gate | Result |
+|---|---|
+| builds | no warnings |
+| `make check` | 27/27 on both builds; 0 sanitizer lines; the A-worker tests run directly 3× with identical output |
+| `real_s28` | liveness 43/43, acceptance 118/118, health 58/58, stress 44/44 (both builds; 0 sanitizer reports) |
+| `real_s27` | 48/48 (both builds) |
+| legacy | E2E legacy 46/46 and inline 49/49; `real_s22` identical to its golden; VTY transcripts 5/5 |
+| harnesses | the existing harnesses unchanged by the runs |
+
+**Mutations** (`s3-1/mutation`): 17 run, 16 caught.
+* **Caught:**
+  * ECHO never started;
+  * any token accepted;
+  * misses not reset;
+  * no SUSPECT;
+  * threshold off by one;
+  * threshold without `worker_lost()`;
+  * ECHO not stopped by `worker_lost()`;
+  * ECHO not stopped by `aworker_pool_stop()` (crash);
+  * no stall rule;
+  * SUSPECT not reported to the BSC;
+  * WORKER_STATE always ok;
+  * `echo-interval` missing from the canonical document;
+  * `write` emitting the default;
+  * the decoder accepting any health;
+  * osmo-bsc ignoring the reported SUSPECT (real stack);
+  * the threshold only logging (real stack).
+* **Survived:** E2, ECHO started already at the HELLO. It is equivalent, because the timer itself does nothing unless
+  the worker is READY.
+* **Combined mutation E2b:** started at the HELLO *and* without the timer's READY check. It was first not caught,
+  because T13 advanced its fake clock 5 s in one step, which the stall rule treats as a stall of the pool owner. The
+  check now advances in 1 s steps, and E2b is caught.
+
+**Limitations:**
+* **SUSPECT is not enforced yet:** it is recorded and shown, but nothing excludes a SUSPECT worker from new assignments
+  yet. That is 2b, which is not implemented; in this system a worker carries its cs7 instance's whole A link, so until
+  2b SUSPECT is an operator signal.
+* **Event-loop liveness only:** ECHO tests the worker's event loop. A worker whose loop runs while its SCCP/M3UA
+  processing is broken is not detected by it.
+* **Detection window:** detection takes `echo-interval × echo-misses` up to one interval more (6–8 s with the
+  defaults), plus the SIGTERM grace for a process that does not exit (1 s), plus the restart policy (`restart-delay`).
+  A worker that hangs for less than the threshold and recovers is SUSPECT, then ok, and is not lost.
+* **The BSC's view in supervisor mode:** it follows WORKER_STATE, sent at attach and on every health change, not on
+  every ECHO. The last-answer time it shows is the one of the latest report.
+* **Legacy behaviour change, as decided:** osmo-bsc in legacy mode now kills and replaces a hung worker. Before, it
+  waited forever.
+* **Not covered by S3-1:** 2a-7, 2a-8, 2b, 2c and 2d (§13.6).
 

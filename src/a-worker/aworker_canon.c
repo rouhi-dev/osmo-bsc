@@ -139,6 +139,8 @@ char *aworker_canon_build(void *ctx, const struct aworker_pool_cfg *cfg, const s
 	add(&d, "P stable-time %u\n", cfg->stable_time);
 	add(&d, "P max-restarts %u window %u\n", cfg->max_restarts, cfg->restart_window);
 	add(&d, "P on-worker-failure %s\n", get_value_string(aworker_failure_policy_names, cfg->on_failure));
+	add(&d, "P echo-interval %u\n", cfg->echo_interval);
+	add(&d, "P echo-misses %u\n", cfg->echo_misses);
 	add(&d, "P session-echo-interval %u\n", cfg->session_echo_interval);
 	add(&d, "P session-echo-misses %u\n", cfg->session_echo_misses);
 	add(&d, "P detach-release-timeout-ms %u\n", cfg->detach_release_timeout_ms);

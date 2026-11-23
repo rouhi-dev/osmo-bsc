@@ -175,6 +175,12 @@ static const struct value_string attach_state_names[] = {
 	{ 0, NULL }
 };
 
+static const struct value_string health_names[] = {
+	{ AWORKER_IPC_HEALTH_OK, "ok" },
+	{ AWORKER_IPC_HEALTH_SUSPECT, "SUSPECT" },
+	{ 0, NULL }
+};
+
 static const struct value_string op_names[] = {
 	{ AWORKER_IPC_OP_STATUS, "status" },
 	{ AWORKER_IPC_OP_RESET_WORKER, "reset-worker" },
@@ -196,6 +202,11 @@ const char *aworker_ipc_state_cause_name(uint8_t cause)
 const char *aworker_ipc_attach_state_name(uint8_t state)
 {
 	return get_value_string(attach_state_names, state);
+}
+
+const char *aworker_ipc_health_name(uint8_t health)
+{
+	return get_value_string(health_names, health);
 }
 
 const char *aworker_ipc_op_name(uint8_t op)
@@ -904,13 +915,14 @@ int aworker_ipc_enc_worker_down(void *ctx, struct msgb **out, uint16_t worker_id
 }
 
 int aworker_ipc_enc_worker_state(void *ctx, struct msgb **out, uint16_t worker_idx, uint8_t pool_state, uint8_t attach,
-				 uint32_t incarnation, uint32_t session_id)
+				 uint32_t incarnation, uint32_t session_id, uint8_t health, uint8_t echo_misses,
+				 uint32_t echo_ok_at)
 {
 	struct msgb *msg;
 
 	*out = NULL;
 	if (worker_idx >= AWORKER_IPC_MAX_WORKERS || pool_state > AWORKER_IPC_POOL_STATE_MAX
-	    || attach > AWORKER_IPC_ATT_DETACHING)
+	    || attach > AWORKER_IPC_ATT_DETACHING || health > AWORKER_IPC_HEALTH_SUSPECT)
 		return -EINVAL;
 	if (!(msg = frame_start(ctx, AWORKER_IPC_MT_WORKER_STATE, 0)))
 		return -ENOMEM;
@@ -919,6 +931,10 @@ int aworker_ipc_enc_worker_state(void *ctx, struct msgb **out, uint16_t worker_i
 	put_u8(msg, attach);
 	put_u32(msg, incarnation);
 	put_u32(msg, session_id);
+	put_u8(msg, health);
+	put_u8(msg, echo_misses);
+	put_u16(msg, 0);
+	put_u32(msg, echo_ok_at);
 	return frame_end(msg, out);
 }
 
@@ -1677,9 +1693,15 @@ static void dec_body(struct rd *r, struct aworker_ipc_msg *m)
 		m->u.worker_state.attach = get_u8(r);
 		m->u.worker_state.incarnation = get_u32(r);
 		m->u.worker_state.session_id = get_u32(r);
+		m->u.worker_state.health = get_u8(r);
+		m->u.worker_state.echo_misses = get_u8(r);
+		if (get_u16(r) != 0)
+			rd_fail(r, AWORKER_IPC_ERR_BAD_RESERVED);
+		m->u.worker_state.echo_ok_at = get_u32(r);
 		if (!r->err && (m->u.worker_state.worker_idx >= AWORKER_IPC_MAX_WORKERS
 				|| m->u.worker_state.pool_state > AWORKER_IPC_POOL_STATE_MAX
-				|| m->u.worker_state.attach > AWORKER_IPC_ATT_DETACHING))
+				|| m->u.worker_state.attach > AWORKER_IPC_ATT_DETACHING
+				|| m->u.worker_state.health > AWORKER_IPC_HEALTH_SUSPECT))
 			rd_fail(r, AWORKER_IPC_ERR_BAD_VALUE);
 		break;
 	case AWORKER_IPC_MT_OP_REQUEST:

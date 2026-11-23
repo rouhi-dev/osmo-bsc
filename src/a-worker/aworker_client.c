@@ -278,9 +278,13 @@ static void c_rx_cb(struct aworker_ipc_link *link, const struct aworker_ipc_msg 
 		aworker_pool_client_worker_down(m->u.worker_down.worker_idx, why);
 		return;
 	case AWORKER_IPC_MT_WORKER_STATE:
-		LOGC(LOGL_INFO, "worker %u: %s, incarnation %u, %s\n", m->u.worker_state.worker_idx,
-		     aworker_state_name(m->u.worker_state.pool_state), m->u.worker_state.incarnation,
-		     aworker_ipc_attach_state_name(m->u.worker_state.attach));
+		LOGC(LOGL_INFO, "worker %u: %s, incarnation %u, %s, liveness %s (%u ECHO(s) unanswered)\n",
+		     m->u.worker_state.worker_idx, aworker_state_name(m->u.worker_state.pool_state),
+		     m->u.worker_state.incarnation, aworker_ipc_attach_state_name(m->u.worker_state.attach),
+		     aworker_ipc_health_name(m->u.worker_state.health), m->u.worker_state.echo_misses);
+		aworker_pool_client_worker_health(m->u.worker_state.worker_idx, m->u.worker_state.incarnation,
+						  m->u.worker_state.health == AWORKER_IPC_HEALTH_SUSPECT,
+						  m->u.worker_state.echo_misses, (time_t)m->u.worker_state.echo_ok_at);
 		return;
 	case AWORKER_IPC_MT_ECHO_RSP:
 		if (m->u.echo_token == g_c.echo_token && g_c.echo_outstanding) {

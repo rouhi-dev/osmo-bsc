@@ -83,6 +83,11 @@ struct aworker;
 /* sizeof(((struct sockaddr_un *)0)->sun_path) on Linux: a socket path must be shorter (its NUL included). */
 #define AWORKER_SOCKET_PATH_MAX	108
 #define AWORKER_SESSION_ECHO_MISSES_DEFAULT	3
+/* Worker ECHO (2a-6, S3-1): the pool owner (osmo-bsc in legacy mode, the Supervisor) ECHOes every READY worker on its
+ * control link every echo-interval seconds. The first unanswered ECHO makes the worker SUSPECT; echo-misses in a row
+ * lose it (worker_lost("liveness")). Approved defaults, plan 11 item 1. */
+#define AWORKER_ECHO_INTERVAL_DEFAULT	2
+#define AWORKER_ECHO_MISSES_DEFAULT	3
 #define AWORKER_MAX_RESTARTS_LIMIT	32	/*!< largest 'max-restarts' */
 
 /* Taking a worker down never blocks the main process: SIGTERM, then waitpid(WNOHANG) from a timer, SIGKILL after
@@ -157,6 +162,10 @@ struct aworker_pool_worker_info {
 					 *   the next restart waits restart-delay * 2^backoff_step, capped */
 	unsigned int restart_delay;	/*!< seconds: delay of the restart scheduled last (0 if none so far) */
 	unsigned int restarts_in_window; /*!< recorded unplanned restarts less than 'window' seconds old */
+	/* Liveness (worker ECHO, S3-1). In supervisor mode (osmo-bsc's client pool) as last reported by the Supervisor. */
+	bool suspect;			/*!< READY, but the last ECHO went unanswered: keep it out of new assignments */
+	unsigned int echo_misses;	/*!< consecutive unanswered ECHOs */
+	time_t echo_ok_at;		/*!< wall clock of the last answered ECHO; 0: none (this process) yet */
 };
 
 struct aworker_pool_cfg {
@@ -182,6 +191,9 @@ struct aworker_pool_cfg {
 	char *supervisor_socket;
 	unsigned int session_echo_interval;	/*!< seconds between session ECHO_REQs (D-S12) */
 	unsigned int session_echo_misses;	/*!< consecutive misses that count as the threshold (D-S12) */
+	unsigned int echo_interval;	/*!< seconds between worker ECHOs on the control link (2a-6); 0: none (not settable
+					 *   from the VTY) */
+	unsigned int echo_misses;	/*!< consecutive unanswered worker ECHOs that lose the worker */
 	/*! A detaching worker's confirmation window for the releases it requested (S2-6, SUP 10.1 step 3), in ms.
 	 * D-S9, decided 2026-11-22 from the plan 13.4 measurements: AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS. */
 	unsigned int detach_release_timeout_ms;

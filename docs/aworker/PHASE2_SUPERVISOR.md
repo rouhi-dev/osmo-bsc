@@ -17,8 +17,8 @@ SCCP connections within `detach-release-timeout-ms` (D-S9: 2000 ms) before it un
 osmo-bsc with `mode supervisor` starts no worker; its session client attaches to the Supervisor's workers (§12, as
 implemented), and a BSC crash leaves the workers, their SCTP associations and M3UA state unchanged (real binaries,
 plan §14.10). **S2-8:** the full scenario of plan §13.5, session health, fencing, races and recovery times verified
-with the real binaries (plan §14.11). Where this document describes more than that, it describes the target, not existing code. What exists is
-marked **as implemented** below; plan §12 and §14.5–§14.11 have the record and the verification results.
+with the real binaries (plan §14.11). **S3-1:** worker ECHO liveness (2a-6, §9.2) in both modes (plan §14.12). Where this document describes more than that, it describes the target, not existing code. What exists is
+marked **as implemented** below; plan §12 and §14.5–§14.12 have the record and the verification results.
 
 **Run `bsc-aworker` together with osmo-bsc only with `mode supervisor` in `a-worker-pool`.** With the default `mode
 legacy` osmo-bsc starts its own workers, so both programs would start a worker for every cs7 instance and open the
@@ -427,7 +427,9 @@ checked. In particular, no ASP or AS exists after parsing the BSC view. See plan
 1`; P lines `P <key> <value>` for workers, each `worker I cs7-instance X`, `supervisor-socket` (or `none`),
 startup-timeout, restart-delay, restart-delay-max, stable-time, `max-restarts N window S`, on-worker-failure,
 session-echo-interval and session-echo-misses -- the keys that exist; keys proposed above but not implemented yet
-(mode, worker ECHO, protocol-timeout, detach-release-timeout) join with a new representation version; C lines
+(mode, worker ECHO, protocol-timeout, detach-release-timeout) join with a new representation version (since then:
+detach-release-timeout version 2/3, mode version 4, worker ECHO `echo-interval`/`echo-misses` version 5 (S3-1);
+protocol-timeout not yet); C lines
 `C <worker> <depth> <tokens>` from `cmd_make_strvec2()`. Built from what each process parsed
 (`aworker_pool_canon_document()`); both readers -- the Supervisor's and osmo-bsc's inline read -- give the same document
 (tested). SESSION_OPEN passes it as a sealed memfd; the Supervisor compares exactly and names the first differing line
@@ -507,7 +509,7 @@ a-worker-pool
  stable-time 60
  max-restarts 5 window 300
  on-worker-failure restart
-! [proposed] 2a-6 worker ECHO, approved defaults
+! 2a-6 worker ECHO, approved defaults (implemented in S3-1; written only when not default)
  echo-interval 2
  echo-misses 3
 ! [proposed] session ECHO; values are placeholders to be tuned (D-S12), not defaults
@@ -820,8 +822,16 @@ No per-record session field is added [A].
 * **BSC stopped (SIGSTOP):** UNRESPONSIVE after 3.3 s and the miss threshold after 7.3 s. Workers, data links, SCTP
   associations and ASPs are untouched, and a second BSC is refused busy.
 * **Supervisor stopped:** the BSC alarms after 3.6 s and traffic continues over the data links.
-* **D-S12 confirmed:** no false alarm in any run where no process was stopped (ASan included). Worker ECHO (left
-  column) is still gated (2a-6).
+* **D-S12 confirmed:** no false alarm in any run where no process was stopped (ASan included).
+
+**Worker ECHO (left column), as implemented (S3-1, plan §14.12), in both modes:**
+* **Mechanism:** the pool owner (osmo-bsc in legacy mode, `bsc-aworker`) ECHOes each READY worker on its control link.
+  The first unanswered ECHO makes the worker SUSPECT, recorded but not yet enforced (2b). `echo-misses` in a row lose
+  it with `worker_lost("liveness")`, the usual termination and failure policy.
+* **The BSC:** in supervisor mode it learns SUSPECT and recovery in WORKER_STATE (IPC 2.1).
+* **Stall rule:** a tick that finds the pool owner itself stalled does not count.
+* **Measured on the real stack:** SUSPECT 3.3 s, lost 7.3 s after a worker was SIGSTOPped. The session is unaffected,
+  and a stopped BSC or Supervisor makes no worker SUSPECT.
 
 ### 9.3 Fencing
 
@@ -1172,7 +1182,8 @@ Approved decisions stand:
 * worker-local failures;
 * global errors refuse startup.
 
-Approved defaults are unchanged. **2a-6 does not resume before the S7 gate** (plan §13.6).
+Approved defaults are unchanged. **2a-6 does not resume before the S7 gate** (plan §13.6). S7 passed (S2-8); 2a-6 is
+implemented as S3-1 (plan §14.12).
 
 ## 15. Responsibility boundary and handoff
 

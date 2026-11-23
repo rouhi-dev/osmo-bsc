@@ -13,16 +13,16 @@ X2: a peer of another uid is refused before anything is read
     pool: 2 worker(s)
     session: NONE
     CLOSING entered: 0
-    worker 0: READY, incarnation 1, none
-    worker 1: READY, incarnation 1, none
+    worker 0: READY, incarnation 1, none, liveness ok
+    worker 1: READY, incarnation 1, none, liveness ok
 X3: SESSION_OPEN admitted: ACCEPT, WORKER_UP per worker, data links, ATTACHED
   session 1, boot nonce set, WORKER_UP 2, incarnations 1/1, attached attached/attached
   STATUS:
     pool: 2 worker(s)
     session: ACTIVE, id 1, fencing available, ECHO misses N
     CLOSING entered: 0
-    worker 0: READY, incarnation 1, attached session 1
-    worker 1: READY, incarnation 1, attached session 1
+    worker 0: READY, incarnation 1, attached session 1, liveness ok
+    worker 1: READY, incarnation 1, attached session 1, liveness ok
 X4: a second BSC is busy; other refusals
   second BSC: busy (session 1 is ACTIVE)
   version 2: version (session protocol version 2 asked for; this Supervisor speaks 1)
@@ -41,8 +41,8 @@ X7: an UNRESPONSIVE BSC: nothing happens to the workers, and no second BSC is ad
     pool: 2 worker(s)
     session: UNRESPONSIVE, id 103, fencing available, ECHO misses N
     CLOSING entered: 102
-    worker 0: READY, incarnation 1, attached session 103
-    worker 1: READY, incarnation 1, attached session 103
+    worker 0: READY, incarnation 1, attached session 103, liveness ok
+    worker 1: READY, incarnation 1, attached session 103, liveness ok
   answering again: ACTIVE
 X8: fencing: SIGKILL through the pidfd, exit confirmed, CLOSING once, then a new BSC is admitted
   FENCE_SESSION: rc 0, fenced (exit confirmed, or its EOF first)
@@ -50,8 +50,13 @@ X8: fencing: SIGKILL through the pidfd, exit confirmed, CLOSING once, then a new
   a new BSC: admitted
 X10: a worker lost: WORKER_DOWN for it only; its replacement is attached again
   WORKER_DOWN: worker 0 0, worker 1 1 (lost); WORKER_UP for worker 1 incarnation 2
+X10b: a hung worker (SIGSTOP): SUSPECT, then lost (liveness) and replaced; nothing else is affected
+  WORKER_STATE to the BSC: worker 1 SUSPECT 2-4 s after it stopped; STATUS shows it; no WORKER_DOWN yet
+  WORKER_DOWN(lost) for worker 1 6-8 s after it stopped
+  the stopped process was killed and collected; WORKER_UP for its replacement (incarnation +1), attached
+  worker 0: same pid, never SUSPECT, its data link open; the session ACTIVE (never UNRESPONSIVE)
 X11: SESSION_CLOSE immediately followed by EOF: CLOSING entered once
-  exactly one more CLOSING (was 106)
+  exactly one more CLOSING (was 107)
 X9: the BSC is SIGKILLed: each worker sees EOF on its data link by itself (DETACH delayed by 3 s)
   worker 0: its data endpoint is held by 1 process (the worker), the BSC end by the BSC only
   worker 1: its data endpoint is held by 1 process (the worker), the BSC end by the BSC only

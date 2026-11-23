@@ -25,7 +25,7 @@
  * by this code in both processes, from what each of them parsed; raw files are never compared. Text, one line per
  * item, each ending in '\n'; three parts (CD-1, as proposed in PHASE2_SUPERVISOR.md §4.6 and approved for S2-5):
  *
- *   H  "aworker-canonical-config 4"
+ *   H  "aworker-canonical-config 5"
  *      The representation version. ANY change to what this file writes -- a key added, an order or a format changed --
  *      changes it; a different H is a configuration mismatch of its own.
  *   P  "P <key> <value...>", the EFFECTIVE pool definition: every Supervisor- and worker-relevant 'a-worker-pool' value
@@ -37,6 +37,8 @@
  *        startup-timeout, restart-delay, restart-delay-max, stable-time S
  *        max-restarts N window S
  *        on-worker-failure restart|shutdown
+ *        echo-interval S                          (since version 5, S3-1: worker ECHO, 2a-6)
+ *        echo-misses N                            (since version 5)
  *        session-echo-interval S
  *        session-echo-misses N
  *        detach-release-timeout-ms N              (since version 2, S2-6; version 3: always a number, D-S9 default
@@ -61,7 +63,7 @@
 struct aworker_pool_cfg;
 struct aworker_cfg_model;
 
-#define AWORKER_CANON_VERSION	4
+#define AWORKER_CANON_VERSION	5
 #define AWORKER_CANON_HEADER	"aworker-canonical-config"
 /*! Largest document either side builds or accepts (SESSION_OPEN passes it in a sealed memfd). */
 #define AWORKER_CANON_MAX	(512 * 1024)

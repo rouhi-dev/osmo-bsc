@@ -122,4 +122,12 @@ P30: a pool configuration that differs from the file read at startup is refused 
   no fork, no pool, no snapshot
   the same configuration as the file: started
   the file read at startup uses the file form, the running configuration the inline form: refused
+P31: a hung worker (SIGSTOP) is found by worker ECHO: SUSPECT, then lost (liveness) and replaced
+  two real workers (legacy argv, --aworker-config FILE) READY; both answer the pool's ECHOs
+  worker 0 SUSPECT (still READY, same process, 1 miss) 2-4 s after it stopped
+  worker 0 lost (liveness) 6-8 s after it stopped
+  the stopped process was killed and collected; a new process (start 2) is READY, not SUSPECT
+  worker 1: same process, READY throughout, never SUSPECT, its event loop kept running
+  the main event loop was never blocked
+  pool stopped: every worker collected
 PASSED

@@ -58,5 +58,17 @@ T12: expected cs7 ownership with the inline form
   two workers on one instance are refused
   a worker with both forms is refused
   an inline pool without the configuration file it was read from is refused before any fork (no pool, nothing started)
+T13: worker ECHO (liveness), echo-interval 2 s, echo-misses 3, on a fake clock
+  STARTING (HELLO done, no CS7_INFO): no ECHO in 5 s
+  READY: the first ECHO_REQ one echo-interval later (token 1), not before
+  the matching ECHO_RSP is recorded: last answer set, not SUSPECT, 0 misses
+  a wrong token (99) and a stale one (1) do not count: the first miss makes worker 0 SUSPECT (still READY, 1 miss); worker 1 is not affected
+  the answer to the outstanding ECHO (token 3) ends SUSPECT and resets the misses
+  this process stalls 10 s with worker 0's answer unread: the late tick is not counted (no SUSPECT, no new ECHO), the answer is read
+  unanswered tick 1: SUSPECT, 1 miss(es), still READY, the next ECHO_REQ sent
+  unanswered tick 2: SUSPECT, 2 miss(es), still READY, the next ECHO_REQ sent
+  unanswered tick 3 (echo-misses): worker_lost("liveness"): worker 0 STOPPED, its ECHO state cleared; worker 1 READY
+  10 s later: nothing more about worker 0 (its ECHO timer is gone); worker 1 still ECHOed
+  pool stopped with an ECHO outstanding: no timer fires afterwards
 talloc blocks at the end: unchanged
 PASSED

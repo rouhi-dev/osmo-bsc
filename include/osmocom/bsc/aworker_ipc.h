@@ -98,7 +98,9 @@
  *   WORKER_DOWN    C  worker_idx u16 (< 16) | reason u8 (enum aworker_ipc_down_reason) | reserved u8 = 0 |
  *                     incarnation u32 (!= 0) | session_id u32 (!= 0)
  *   WORKER_STATE   C  worker_idx u16 (< 16) | pool_state u8 (enum aworker_state) | attach u8 (enum
- *                     aworker_ipc_attach_state) | incarnation u32 | session_id u32
+ *                     aworker_ipc_attach_state) | incarnation u32 | session_id u32 | health u8 (enum
+ *                     aworker_ipc_health) | echo_misses u8 | reserved u16 = 0 | echo_ok_at u32 (the last
+ *                     answered ECHO, seconds since the epoch; 0: none yet)        (health .. echo_ok_at: minor 1)
  *   OP_REQUEST     S  op u8 (enum aworker_ipc_op) | reserved u8 = 0 | arg u16 (RESET_WORKER: the worker index, else 0)
  *   OP_RESULT      C  op u8 (enum aworker_ipc_op) | reserved u8 = 0 | rc i32 (0 or a negative errno) | TEXT
  * TEXT: len u16 (<= AWORKER_IPC_MAX_TEXT) + len octets of printable ASCII or '\n'; always the last element.
@@ -147,7 +149,9 @@ struct msgb;
 #define AWORKER_IPC_MAGIC0		0x41	/* 'A' */
 #define AWORKER_IPC_MAGIC1		0x57	/* 'W' */
 #define AWORKER_IPC_VERSION		2	/* major */
-#define AWORKER_IPC_VERSION_MINOR	0
+/* Minor 1 (S3-1): WORKER_STATE carries the worker's liveness (health, ECHO misses, last answer). Peers of different
+ * minors never exchange WORKER_STATE: a session needs equal canonical documents, whose version (5) came with it. */
+#define AWORKER_IPC_VERSION_MINOR	1
 #define AWORKER_IPC_HDR_LEN		16
 #define AWORKER_IPC_MAX_FRAME		4096
 #define AWORKER_IPC_MAX_DATA		2048
@@ -210,6 +214,12 @@ enum aworker_ipc_attach_state {
 	AWORKER_IPC_ATT_DETACHED = 2,
 	AWORKER_IPC_ATT_ATTACHING = 3,	/*!< WORKER_STATE only: ATTACH sent, STATE not received yet */
 	AWORKER_IPC_ATT_DETACHING = 4,	/*!< WORKER_STATE only: DETACH sent, STATE not received yet */
+};
+
+/*! A worker's liveness as its pool owner sees it (worker ECHO, 2a-6; WORKER_STATE since minor 1). */
+enum aworker_ipc_health {
+	AWORKER_IPC_HEALTH_OK = 0,	/*!< every ECHO answered (or none due yet) */
+	AWORKER_IPC_HEALTH_SUSPECT = 1,	/*!< the last ECHO was not answered in time; lost at 'echo-misses' */
 };
 
 /*! Why a worker sent STATE. */
@@ -446,6 +456,9 @@ struct aworker_ipc_msg {
 			uint8_t attach;		/*!< enum aworker_ipc_attach_state */
 			uint32_t incarnation;
 			uint32_t session_id;
+			uint8_t health;		/*!< enum aworker_ipc_health */
+			uint8_t echo_misses;	/*!< consecutive unanswered ECHOs */
+			uint32_t echo_ok_at;	/*!< last answered ECHO, seconds since the epoch; 0: none */
 		} worker_state;
 		struct {
 			uint8_t op;		/*!< enum aworker_ipc_op */
@@ -534,13 +547,15 @@ int aworker_ipc_enc_worker_up(void *ctx, struct msgb **out, uint16_t worker_idx,
 int aworker_ipc_enc_worker_down(void *ctx, struct msgb **out, uint16_t worker_idx, uint8_t reason,
 				uint32_t incarnation, uint32_t session_id);
 int aworker_ipc_enc_worker_state(void *ctx, struct msgb **out, uint16_t worker_idx, uint8_t pool_state, uint8_t attach,
-				 uint32_t incarnation, uint32_t session_id);
+				 uint32_t incarnation, uint32_t session_id, uint8_t health, uint8_t echo_misses,
+				 uint32_t echo_ok_at);
 int aworker_ipc_enc_op_request(void *ctx, struct msgb **out, uint8_t op, uint16_t arg);
 /*! text as for SESSION_REJECT's detail. */
 int aworker_ipc_enc_op_result(void *ctx, struct msgb **out, uint8_t op, int32_t rc, const char *text);
 const char *aworker_ipc_reject_reason_name(uint8_t reason);
 const char *aworker_ipc_state_cause_name(uint8_t cause);
 const char *aworker_ipc_attach_state_name(uint8_t state);
+const char *aworker_ipc_health_name(uint8_t health);
 const char *aworker_ipc_op_name(uint8_t op);
 int aworker_ipc_enc_user_bind(void *ctx, struct msgb **out, uint32_t user_ref, uint32_t cs7_id, uint16_t ssn,
 			      const char *name);

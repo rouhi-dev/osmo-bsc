@@ -76,6 +76,8 @@ static struct aworker_pool_cfg g_cfg = {
 	.on_failure = AWORKER_FAILURE_RESTART,
 	.session_echo_interval = AWORKER_SESSION_ECHO_INTERVAL_DEFAULT,
 	.session_echo_misses = AWORKER_SESSION_ECHO_MISSES_DEFAULT,
+	.echo_interval = AWORKER_ECHO_INTERVAL_DEFAULT,
+	.echo_misses = AWORKER_ECHO_MISSES_DEFAULT,
 	.detach_release_timeout_ms = AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS,
 };
 
@@ -989,10 +991,13 @@ static void restart_timer_cb(void *data)
 /* The worker is gone: drop its link and tell the users right away (that is what confines the failure to this
  * worker's cs7 instances), then collect the process without blocking and apply the failure policy once it is
  * collected. */
+static void echo_stop(struct aworker *w);
+
 static void worker_lost(struct aworker *w, const char *why)
 {
-	/* Whatever the cause, this process can no longer time out at startup. */
+	/* Whatever the cause, this process can no longer time out at startup, nor miss an ECHO. */
 	osmo_timer_del(&w->start_timer);
+	echo_stop(w);
 	/* Already being taken down: the link is gone and the users were told; collection is under way. */
 	if (w->state == AWORKER_ST_TERMINATING)
 		return;
@@ -1024,6 +1029,124 @@ static void worker_lost(struct aworker *w, const char *why)
 	}
 	w->last_pid = 0;
 	worker_apply_policy(w, false);
+}
+
+/***********************************************************************
+ * Worker ECHO, liveness (2a-6, S3-1)
+ ***********************************************************************/
+
+/* A worker that is alive but hung -- stopped, deadlocked, spinning -- exits nothing and closes no socket; the kernel
+ * even keeps its SCTP association up. Only a request its event loop must answer finds it: every echo-interval the
+ * pool owner sends ECHO_REQ on the control link (the worker's link layer answers it from the worker's own event
+ * loop). A tick that finds the previous ECHO unanswered is a miss: the first makes the worker SUSPECT (it stays READY
+ * and its users stay bound; SUSPECT is kept for the selection of 2b), echo-misses in a row lose it through
+ * worker_lost("liveness"), the same path as any other loss (termination, collection, the failure policy). Only
+ * READY workers are ECHOed: STARTING has its startup timeout; TERMINATING, RESTARTING, FAILED and STOPPED have no
+ * running process to ask. The client pool of osmo-bsc in supervisor mode has no control link and never ECHOes. */
+
+static void echo_timer_cb(void *data);
+
+static void echo_schedule(struct aworker *w)
+{
+	osmo_clock_gettime(CLOCK_MONOTONIC, &w->echo_sched);
+	osmo_timer_schedule(&w->echo_timer, w->pool->cfg.echo_interval, 0);
+}
+
+static void echo_health_changed(struct aworker *w)
+{
+	if (g_session_hooks && g_session_hooks->worker_health)
+		g_session_hooks->worker_health(w);
+}
+
+/* READY: start ECHOing with a clean record (a new process has answered nothing yet). */
+static void echo_start(struct aworker *w)
+{
+	osmo_timer_del(&w->echo_timer);
+	w->echo_outstanding = false;
+	w->echo_misses = 0;
+	w->suspect = false;
+	w->echo_ok_at = 0;
+	if (w->pool->client || !w->pool->cfg.echo_interval)
+		return;
+	osmo_timer_setup(&w->echo_timer, echo_timer_cb, w);
+	echo_schedule(w);
+}
+
+/* Every way out of READY: no ECHO is pending any more, and none can be counted. */
+static void echo_stop(struct aworker *w)
+{
+	osmo_timer_del(&w->echo_timer);
+	w->echo_outstanding = false;
+	w->echo_misses = 0;
+	w->suspect = false;
+}
+
+static void echo_timer_cb(void *data)
+{
+	struct aworker *w = data;
+	const struct aworker_pool_cfg *cfg = &w->pool->cfg;
+	struct msgb *rec;
+
+	if (w->state != AWORKER_ST_READY || !w->link || w->pool->stopping)
+		return;
+	/* A tick more than half an interval late means this process itself did not run (stopped, or its event loop
+	 * blocked): the worker's answer may be waiting unread on the link -- libosmocore runs due timers before it
+	 * reads descriptors. Such a tick blames nobody; the answer is read right after it. */
+	if (ms_since(&w->echo_sched) > cfg->echo_interval * 1500) {
+		LOGW(w, LOGL_INFO, "ECHO tick %u ms late (this process was not running): not counted\n",
+		     ms_since(&w->echo_sched) - cfg->echo_interval * 1000);
+		echo_schedule(w);
+		return;
+	}
+	if (w->echo_outstanding) {
+		w->echo_misses++;
+		if (w->echo_misses >= cfg->echo_misses) {
+			LOGW(w, LOGL_ERROR, "ECHO %u unanswered: %u ECHO(s) in a row without an answer (echo-misses %u,"
+			     " echo-interval %u s); the worker is alive but not working: lost (liveness)\n",
+			     w->echo_token, w->echo_misses, cfg->echo_misses, cfg->echo_interval);
+			worker_lost(w, "liveness");
+			return;
+		}
+		if (!w->suspect) {
+			w->suspect = true;
+			LOGW(w, LOGL_NOTICE, "ECHO %u unanswered: SUSPECT (lost after %u in a row)\n", w->echo_token,
+			     cfg->echo_misses);
+			echo_health_changed(w);
+		} else {
+			LOGW(w, LOGL_NOTICE, "ECHO %u unanswered: %u in a row (lost after %u)\n", w->echo_token,
+			     w->echo_misses, cfg->echo_misses);
+		}
+	}
+	if (aworker_ipc_enc_echo(w->pool->ctx, &rec, false, w->echo_token + 1) < 0) {
+		LOGW(w, LOGL_ERROR, "cannot encode ECHO_REQ\n");
+	} else {
+		w->echo_token++;
+		w->echo_outstanding = true;
+		if (aworker_ipc_link_send(w->link, rec, NULL) < 0)
+			return;	/* the link closed: the worker is lost (and may be gone) */
+	}
+	if (w->state == AWORKER_ST_READY)
+		echo_schedule(w);
+}
+
+/* ECHO_RSP on the control link: only the answer to the outstanding ECHO counts. */
+static void echo_rsp(struct aworker *w, uint32_t token)
+{
+	if (w->state != AWORKER_ST_READY || !w->echo_outstanding || token != w->echo_token) {
+		LOGW(w, LOGL_INFO, "ECHO_RSP %u ignored (%s)\n", token,
+		     w->state != AWORKER_ST_READY ? "not READY" : !w->echo_outstanding ? "no ECHO outstanding"
+		     : "not the outstanding ECHO");
+		return;
+	}
+	w->echo_outstanding = false;
+	w->echo_misses = 0;
+	w->echo_ok_at = time(NULL);
+	osmo_clock_gettime(CLOCK_MONOTONIC, &w->echo_ok_mono);
+	if (w->suspect) {
+		w->suspect = false;
+		LOGW(w, LOGL_NOTICE, "ECHO %u answered: no longer SUSPECT\n", token);
+		echo_health_changed(w);
+	}
 }
 
 /***********************************************************************
@@ -1128,6 +1251,7 @@ static void handle_cs7_info(struct aworker *w, const struct aworker_ipc_msg *m)
 	osmo_timer_del(&w->start_timer);
 	w->ready_seen = true;
 	osmo_clock_gettime(CLOCK_MONOTONIC, &w->ready_since);
+	echo_start(w);
 
 	for (i = 0; i < w->cs7.count; i++) {
 		const struct aworker_ipc_cs7_entry *e = &w->cs7.e[i];
@@ -1179,6 +1303,9 @@ static void link_rx_cb(struct aworker_ipc_link *link, const struct aworker_ipc_m
 	case AWORKER_IPC_MT_GOODBYE:
 		LOGW(w, LOGL_NOTICE, "worker says GOODBYE (reason %u)\n", m->u.goodbye_reason);
 		aworker_ipc_link_close(link);
+		return;
+	case AWORKER_IPC_MT_ECHO_RSP:
+		echo_rsp(w, m->u.echo_token);
 		return;
 	case AWORKER_IPC_MT_STATE:
 		/* Only the Supervisor's sessions ATTACH workers; anywhere else STATE is a protocol violation. */
@@ -2019,6 +2146,9 @@ static void client_worker_lost(struct aworker *w, const char *why)
 		return;
 	LOGW(w, LOGL_NOTICE, "not reachable any more (incarnation %u): %s\n", w->starts, why);
 	w->state = AWORKER_ST_STOPPED;
+	w->suspect = false;
+	w->echo_misses = 0;
+	w->echo_ok_at = 0;
 	w->cs7_reported = false;
 	memset(&w->cs7, 0, sizeof(w->cs7));
 	/* Every SCCP connection of its cs7 instances is torn down, its RESET FSMs restart: as for a lost worker. */
@@ -2151,6 +2281,9 @@ void aworker_pool_client_worker_up(unsigned int idx, uint64_t boot_nonce, uint32
 		return;
 	}
 	w->starts = inc;
+	w->suspect = false;
+	w->echo_misses = 0;
+	w->echo_ok_at = 0;
 	w->cs7 = *cs7;
 	w->cs7_reported = false;
 	w->state = AWORKER_ST_STARTING;
@@ -2165,6 +2298,24 @@ void aworker_pool_client_worker_down(unsigned int idx, const char *why)
 	if (!pool || !pool->client || idx >= pool->num)
 		return;
 	client_worker_lost(pool->worker[idx], why);
+}
+
+void aworker_pool_client_worker_health(unsigned int idx, uint32_t inc, bool suspect, unsigned int echo_misses,
+				       time_t echo_ok_at)
+{
+	struct aworker *w;
+
+	if (!g_pool || !g_pool->client || idx >= g_pool->num)
+		return;
+	w = g_pool->worker[idx];
+	if (w->state == AWORKER_ST_STOPPED || w->starts != inc)
+		return;
+	if (suspect != w->suspect)
+		LOGW(w, suspect ? LOGL_NOTICE : LOGL_INFO, "the Supervisor reports it %s (incarnation %u, %u ECHO(s)"
+		     " unanswered)\n", suspect ? "SUSPECT" : "answering ECHO again", inc, echo_misses);
+	w->suspect = suspect;
+	w->echo_misses = echo_misses;
+	w->echo_ok_at = echo_ok_at;
 }
 
 void aworker_pool_client_all_down(const char *why)
@@ -2217,6 +2368,8 @@ void aworker_pool_stop(void)
 	for (i = 0; i < pool->num; i++) {
 		osmo_timer_del(&pool->worker[i]->restart_timer);
 		osmo_timer_del(&pool->worker[i]->start_timer);
+		/* No ECHO while the GOODBYE flush polls the event loop: a worker busy exiting is not lost. */
+		echo_stop(pool->worker[i]);
 	}
 
 	/* Tell every worker GOODBYE, so that it exits by itself (status 0). Queueing is not enough: osmo-bsc's
@@ -2296,6 +2449,9 @@ int aworker_pool_worker_info(unsigned int idx, struct aworker_pool_worker_info *
 		.backoff_step = worker_next_step(w),
 		.restart_delay = w->restart_delay_s,
 		.restarts_in_window = restarts_in_window(w),
+		.suspect = w->state == AWORKER_ST_READY && w->suspect,
+		.echo_misses = w->echo_misses,
+		.echo_ok_at = w->echo_ok_at,
 	};
 	return 0;
 }
@@ -2372,6 +2528,39 @@ bool aworker_pool_cs7_info(uint32_t cs7_id, struct aworker_ipc_cs7_entry *out)
  * Diagnostics
  ***********************************************************************/
 
+/* 'show a-worker-pool': a READY worker's liveness (worker ECHO). */
+static void dump_liveness(struct vty *vty, const struct aworker_pool *pool, const struct aworker *w)
+{
+	char last[64];
+
+	if (pool->client) {
+		/* osmo-bsc in supervisor mode: what the Supervisor last reported (WORKER_STATE, sent when the worker is
+		 * attached and whenever it becomes SUSPECT or answers again). */
+		if (w->echo_ok_at) {
+			struct tm tm;
+			strftime(last, sizeof(last), "%Y-%m-%d %H:%M:%S", localtime_r(&w->echo_ok_at, &tm));
+		} else {
+			osmo_strlcpy(last, "none reported", sizeof(last));
+		}
+		vty_out(vty, "  liveness (as the Supervisor reported it): %s, %u ECHO(s) unanswered, last ECHO answer"
+			" %s%s", w->suspect ? "SUSPECT" : "ok", w->echo_misses, last, VTY_NEWLINE);
+		return;
+	}
+	if (!pool->cfg.echo_interval) {
+		vty_out(vty, "  liveness: no worker ECHO%s", VTY_NEWLINE);
+		return;
+	}
+	if (w->echo_ok_at) {
+		unsigned int ms = ms_since(&w->echo_ok_mono);
+		snprintf(last, sizeof(last), "%u.%u s ago", ms / 1000, (ms % 1000) / 100);
+	} else {
+		osmo_strlcpy(last, "none yet", sizeof(last));
+	}
+	vty_out(vty, "  liveness: %s, %u ECHO(s) unanswered, last ECHO answer %s (ECHO every %u s, lost after %u"
+		" unanswered)%s", w->suspect ? "SUSPECT" : "ok", w->echo_misses, last, pool->cfg.echo_interval,
+		pool->cfg.echo_misses, VTY_NEWLINE);
+}
+
 void aworker_pool_dump_vty(struct vty *vty)
 {
 	unsigned int i, j;
@@ -2405,6 +2594,8 @@ void aworker_pool_dump_vty(struct vty *vty)
 		vty_out(vty, " worker %u: state %s, pid %ld, starts %u, config file %s%s", w->idx,
 			get_value_string(state_names, w->state), (long)w->pid, w->starts,
 			g_pool->cfg.cfg_file[i] ? g_pool->cfg.cfg_file[i] : "(none)", VTY_NEWLINE);
+		if (w->state == AWORKER_ST_READY)
+			dump_liveness(vty, g_pool, w);
 		if (w->state == AWORKER_ST_FAILED) {
 			char when[32];
 			struct tm tm;

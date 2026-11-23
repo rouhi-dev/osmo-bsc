@@ -371,6 +371,8 @@ struct cli {
 	uint8_t down_reason[2];
 	unsigned int down_count[2];
 	uint8_t att[2];
+	uint8_t health[2];		/* WORKER_STATE's liveness (S3-1) */
+	unsigned int n_suspect[2];	/* WORKER_STATEs reporting SUSPECT */
 	uint8_t op;
 	int32_t rc;
 };
@@ -422,8 +424,12 @@ static void c_rx(struct aworker_ipc_link *link, const struct aworker_ipc_msg *m)
 	case AWORKER_IPC_MT_WORKER_STATE:
 		i = m->u.worker_state.worker_idx;
 		c->n_state++;
-		if (i < 2)
+		if (i < 2) {
 			c->att[i] = m->u.worker_state.attach;
+			c->health[i] = m->u.worker_state.health;
+			if (m->u.worker_state.health == AWORKER_IPC_HEALTH_SUSPECT)
+				c->n_suspect[i]++;
+		}
 		break;
 	case AWORKER_IPC_MT_OP_RESULT:
 		c->n_result++;
@@ -543,6 +549,15 @@ static void normalize(char *t)
 	while ((p = strstr(t, ", pid "))) {
 		char *e = p + 6 + strspn(p + 6, "0123456789");
 		memmove(p, e, strlen(e) + 1);
+	}
+	/* worker liveness (S3-1): whether an ECHO was answered yet, and when, depends on timing; the health stays */
+	for (p = t; (p = strstr(p, ", liveness ")); ) {
+		char *h = p + 11, *e = strchr(h, '\n');
+		size_t hl = strcspn(h, ",\n");
+		if (!e)
+			e = h + strlen(h);
+		memmove(h + hl, e, strlen(e) + 1);
+		p = h + hl;
 	}
 	/* the number of unanswered ECHOs depends on timing */
 	if ((p = strstr(t, "ECHO misses "))) {
@@ -1136,6 +1151,65 @@ static void x_worker_loss(void)
 	CHECK(wait_status("session: CLOSED", 5000));
 }
 
+/* S3-1, worker ECHO with the real Supervisor and real workers: a worker that hangs (SIGSTOP) but stays alive is
+ * found by its missing ECHO answers -- SUSPECT at the first (WORKER_STATE to the BSC), lost at echo-misses (3, every
+ * 2 s: 6-8 s after it stopped) -- and replaced like any lost worker; the other worker and the session go on. */
+static void x_worker_hung(void)
+{
+	struct cli c;
+	struct dl d[2];
+	char t[AWORKER_IPC_MAX_TEXT + 1], *p;
+	long wpid = 0, w0pid = 0;
+	struct timespec t0;
+	unsigned int ms_suspect = 0, ms_down = 0;
+	uint32_t inc1;
+	char want[96];
+
+	printf("X10b: a hung worker (SIGSTOP): SUSPECT, then lost (liveness) and replaced; nothing else is affected\n");
+	CHECK(full_session(&c, d));
+	op(g_sock, AWORKER_IPC_OP_STATUS, 0, t, sizeof(t));
+	p = strstr(t, "worker 1: READY, pid ");
+	CHECK(p && sscanf(p + 21, "%ld", &wpid) == 1);
+	p = strstr(t, "worker 0: READY, pid ");
+	CHECK(p && sscanf(p + 21, "%ld", &w0pid) == 1);
+	CHECK(c.n_suspect[0] == 0 && c.n_suspect[1] == 0);
+	inc1 = c.up_inc[1];
+	/* let ECHOs be answered first: the worker is fine */
+	pump_ms(2500);
+	CHECK(status_has("worker 1: READY") && !status_has("SUSPECT") && !status_has("no ECHO answered yet"));
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	if (wpid > 1)
+		kill(wpid, SIGSTOP);
+	WAIT_FOR(c.n_suspect[1] >= 1, 6000);
+	ms_suspect = ms_since(&t0);
+	CHECK(c.n_suspect[1] == 1 && c.health[1] == AWORKER_IPC_HEALTH_SUSPECT && c.down_count[1] == 0);
+	CHECK(status_has("attached session") && strstr(t, "worker 1"));
+	op(g_sock, AWORKER_IPC_OP_STATUS, 0, t, sizeof(t));
+	CHECK(strstr(t, "liveness SUSPECT") != NULL);
+	printf("  WORKER_STATE to the BSC: worker 1 SUSPECT %s; STATUS shows it; no WORKER_DOWN yet\n",
+	       ms_suspect >= 1900 && ms_suspect <= 4500 ? "2-4 s after it stopped" : "OUTSIDE 2-4 s");
+	CHECK(ms_suspect >= 1900 && ms_suspect <= 4500);
+	WAIT_FOR(c.down_count[1] >= 1, 9000);
+	ms_down = ms_since(&t0);
+	CHECK(c.down_count[1] == 1 && c.down_reason[1] == AWORKER_IPC_DOWN_LOST);
+	printf("  WORKER_DOWN(lost) for worker 1 %s\n",
+	       ms_down >= 5900 && ms_down <= 8500 ? "6-8 s after it stopped" : "OUTSIDE 6-8 s");
+	CHECK(ms_down >= 5900 && ms_down <= 8500);
+	WAIT_FOR(c.n_up >= 3, 8000);
+	CHECK(c.n_up == 3 && c.up_inc[1] == inc1 + 1);
+	snprintf(want, sizeof(want), "worker 1: READY, incarnation %u, attached", inc1 + 1);
+	CHECK(wait_status(want, 5000));
+	CHECK(kill(wpid, 0) < 0 && errno == ESRCH);
+	printf("  the stopped process was killed and collected; WORKER_UP for its replacement (incarnation +1), attached\n");
+	op(g_sock, AWORKER_IPC_OP_STATUS, 0, t, sizeof(t));
+	p = strstr(t, "worker 0: READY, pid ");
+	CHECK(p && atol(p + 21) == w0pid && c.down_count[0] == 0 && c.n_suspect[0] == 0 && !d[0].closed);
+	CHECK(status_has("session: ACTIVE") && !status_has("UNRESPONSIVE"));
+	printf("  worker 0: same pid, never SUSPECT, its data link open; the session ACTIVE (never UNRESPONSIVE)\n");
+	session_end(&c, d);
+	CHECK(wait_status("session: CLOSED", 5000));
+}
+
 static void x_races(struct sup *s)
 {
 	struct cli c;
@@ -1376,6 +1450,7 @@ int main(int argc, char **argv)
 	x_unresponsive();
 	x_fence();
 	x_worker_loss();
+	x_worker_hung();
 	x_races(&s);
 	sup_stop(&s);
 

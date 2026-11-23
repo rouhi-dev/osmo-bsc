@@ -1545,3 +1545,18 @@ All times are on loopback in one host. The last two rows measure the virtual rad
 * **Not in `make check`:** `real_s28.py` needs the whole Osmocom stack and the network namespace.
 * **No DevOps work** (systemd, deployment, CI) was done or is implied (SUP §15).
 
+**Final verification** (clean `git archive` builds of `d50385df5`, the S2-8 record, normal and ASan; evidence:
+`~/dev/osmo-bsc-a-worker-recheck/s2-8/final/`):
+* **Build and unit level:**
+  * no compiler warnings;
+  * `make check` 27/27 on both builds;
+  * every A-worker test (15) run directly 3× on both builds, output identical to its golden;
+  * 0 sanitizer reports from any process.
+* **Legacy mode:** `real_s22.py` PASS on both builds (normal byte-identical to its golden); VTY transcripts 5/5 on
+  both; E2E legacy 46/46 and inline 49/49.
+* **Supervisor mode:** `real_s27.py` 48/48 on both builds; `real_s28.py` acceptance 117/117 on both builds.
+* **ASan:** 0 sanitizer reports in every ASan run.
+* **Harnesses:** `run_e2e.py`, `vtyrun.py`, `real_s22.py` and `real_s27.py` were unchanged by the runs (hashes).
+* **Interruption:** the first attempt was cut off by a host restart after the builds and the normal `make check`. Its
+  partial output is kept as `*.interrupted-2026-11-22`; the run was repeated on the same builds.
+

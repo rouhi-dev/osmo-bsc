@@ -36,7 +36,7 @@ Baseline inspected for revision 3 (the implementation status above is newer):
 
 | Component | Version / commit |
 |---|---|
-| osmo-bsc worktree `~/dev/osmo-bsc-a-worker-pool`, branch `a-worker-pool` | HEAD `fa01448ea` (Phase 1 + 2a-1…2a-5); 1.15.0 pin `1a2627f61` is an ancestor |
+| osmo-bsc worktree `~/dev/osmo-bsc-a-worker-pool`, branch `a-worker-pool` | HEAD `6bd6bd5db` (Phase 1 + 2a-1…2a-5); 1.15.0 pin `1a2627f61` is an ancestor |
 | libosmocore / libosmovty / libosmogsm / libosmoctrl | 1.14.2 (`~/dev/gsm/libs/libosmocore`) |
 | libosmo-sigtran (contains SCCP) | 2.3.0 (`~/dev/gsm/libs/libosmo-sigtran`) |
 | osmo-msc (peer behaviour) | 1.16.0 (`~/dev/gsm/apps/osmo-msc`) |
@@ -354,7 +354,7 @@ checked. In particular, no ASP or AS exists after parsing the BSC view. See plan
   association is possible.
 * **Supervisor mode accepts only the inline form.** The file form is a global error there (single source).
 * **Legacy mode** accepts both forms. The file form is **deprecated**: it is to get a deprecation notice at startup
-  and in the VTY help. **Not implemented yet:** at `b4d890241` neither the startup log nor the VTY help says so. In
+  and in the VTY help. **Not implemented yet:** at `9c4c201bd` neither the startup log nor the VTY help says so. In
   legacy mode with the inline form, the osmo-bsc process builds the worker snapshots itself, using the same
   view-builder code (implemented in S2-2, §4.4).
 * **Configuration writes in inline mode (S2-1 Option C, implemented):** osmo-bsc holds only the BSC view, so every

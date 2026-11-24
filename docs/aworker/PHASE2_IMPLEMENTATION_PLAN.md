@@ -1,14 +1,14 @@
 # A-worker pool, Phase 2: implementation plan, task breakdown, acceptance criteria
 
 Status: **approved** (with the clarifications in §11); implementation in progress. Architecture: `PHASE2_ARCHITECTURE.md` (approved with the decisions
-below). Baseline: `a-worker-pool` at `e54578f2c` (Phase 1).
+below). Baseline: `a-worker-pool` at `c8e45303c` (Phase 1).
 
-> **Revision (after 2a-5, HEAD `fa01448ea`): implementation is paused.** The target architecture now includes a
+> **Revision (after 2a-5, HEAD `6bd6bd5db`): implementation is paused.** The target architecture now includes a
 > standalone Supervisor executable `bsc-aworker` (`src/a-worker/`) so that workers survive a BSC crash. The
 > single configuration source is `osmo-bsc.cfg`. See `PHASE2_SUPERVISOR.md` (revision 3, current target, for final review). The migration
 > plan is §13 below. 2a-6 onwards resumes only under the conditions in §13.6. §1–§12 remain valid for what they
 > describe; where they say "the main process" owns workers, supervisor mode replaces that with the Supervisor.
-> S1 is closed and accepted (uncommitted on `fa01448ea`). The S2-0 review (§14) records the approved decisions, the
+> S1 is closed and accepted (uncommitted on `6bd6bd5db`). The S2-0 review (§14) records the approved decisions, the
 > implementation subphases S2-1 … S2-8 and their mapping to the phases of §13.
 >
 > **Status (2026-11-22):** S1, S2-1 and S2-2 are closed and accepted (S2-2 record: §14.5). S2-3 (`bsc-aworker`,
@@ -237,7 +237,7 @@ and recovery times recorded.
 3. After drain completes: keep the worker stopped until `undrain` (proposed), or restart it automatically?
 4. Confirm the global-error list in §2, in particular "msc instance without owner" and "duplicate claim across
    files" as start-refusing.
-5. Commit authorship for Phase 2 commits: the configured identity (`amrouhi24-hue`) as for `e54578f2c`, or
+5. Commit authorship for Phase 2 commits: the configured identity (`amrouhi24-hue`) as for `c8e45303c`, or
    `rouhi-dev` like the earlier branch commits.
 
 ## 11. Approval record and clarifications
@@ -268,7 +268,7 @@ Approved with these decisions:
 
 ## 12. Progress log
 
-### 2a-1 — GOODBYE delivery at shutdown: committed 3128774b5
+### 2a-1 — GOODBYE delivery at shutdown: committed e7e6b4a93
 
 Deviation from §2a-1 as planned: the plan queued GOODBYE from osmo-bsc's main loop once a shutdown is requested
 and relied on libosmocore's pending-write accounting to flush it. The end-to-end test showed that this is racy:
@@ -279,7 +279,7 @@ loop until `last_written_seq` covers each GOODBYE, then the grace period, then t
 `osmo_bsc_main.c` is unchanged. The E2E harness restart-delay was raised from 10 s to 20 s: the "SMS during
 outage" round trip through the virtual radio stack takes 6–12 s, which exceeded the 10 s window once (run 5).
 
-### 2a-1 follow-up — restart suppression while stopping: committed 04cd7d57a
+### 2a-1 follow-up — restart suppression while stopping: committed 77ae0cfa6
 
 Review requirement: prove deterministically that no replacement worker is spawned while `aworker_pool_stop()` polls
 the event loop. Test P7 (tests/aworker_proc): a restart overdue at stop time, a pending GOODBYE so the flush polls,
@@ -291,11 +291,11 @@ flush); removing either alone is covered by the other, removing both or moving t
 
 The real-stack E2E harness used for Phase 1 and 2a-1 (`run_e2e.py`) lived in a session scratch directory that was
 cleared. It was reconstructed from the session record (original file plus every later edit, replayed in order) and
-re-run against 04cd7d57a: 46/46 checks, identical to run 7. It is now kept outside the repositories in
+re-run against 77ae0cfa6: 46/46 checks, identical to run 7. It is now kept outside the repositories in
 `~/dev/osmo-bsc-a-worker-pool-e2e/run_e2e.py` (run: `python3 -I run_e2e.py <workdir>`), until it moves into gsm-lab
 in 2e.
 
-### 2a-2 — expected ownership map and global checks: committed f487f1a3f
+### 2a-2 — expected ownership map and global checks: committed 74e12f5ff
 
 Before any fork, osmo-bsc reads every worker config file the way the worker does: a worker owns exactly the cs7
 instances its file configures with an `asp`, `as` or `listen` node (`aworker.c` `cs7_collect()`). From those files it
@@ -316,16 +316,16 @@ mutations each fail T10. Removing the `main()` call is caught only by a real-bin
 run osmo-bsc started with an msc no worker serves. Real osmo-bsc: both bad configurations exit 1 before any fork.
 Normal and ASan/UBSan 14/14, E2E 46/46.
 
-### Test fix — P7 control timer: committed 489f1d234
+### Test fix — P7 control timer: committed 20723be5d
 
-P7 (04cd7d57a) scheduled a `struct osmo_timer_list` on the stack without zeroing it. `osmo_timer_setup()` sets
+P7 (77ae0cfa6) scheduled a `struct osmo_timer_list` on the stack without zeroing it. `osmo_timer_setup()` sets
 only `cb` and `data`, so `osmo_timer_add()` could find stack garbage in `active` and call `rb_erase()` on a node that
 was never in the timer tree. The 2a-3a library change altered the stack layout, after which the P7 child crashed
 (SIGSEGV in `rb_erase()`) in every normal-build run. The ASan build happened to hide the crash. The fix
 zero-initialises the timer. It is a test-only change committed on its own before 2a-3a, and passes 14/14 in both
 builds. With the pending 2a-3a change applied, P7 passed 5 of 5 runs, where it had crashed in every run before.
 
-### 2a-3a — worker-local FAILED state and operator reset: committed bb797c02e
+### 2a-3a — worker-local FAILED state and operator reset: committed eaa2ff636
 
 Documented behaviour change: with `on-worker-failure restart` (the default), a worker that exits with
 `AWORKER_EXIT_CONFIG` (66) no longer shuts osmo-bsc down. It enters `AWORKER_ST_FAILED`, and osmo-bsc and the other
@@ -354,7 +354,7 @@ worker 0's pid unchanged, exit 0). Normal and ASan/UBSan 14/14.
 The process tests are numbered in commit order (P5 GOODBYE, P6 lingering workers, P7 restart while stopping, P8
 FAILED/reset, P9 ownership), not as listed in §3.
 
-### 2a-3b — runtime CS7_INFO ownership validation: committed 305f72cc2
+### 2a-3b — runtime CS7_INFO ownership validation: committed 1030e2bd2
 
 `handle_cs7_info()` checks each claim against the 2a-2 map. On a mismatch it closes the link with `pending_fail =
 ownership`, and once the process is collected the worker is FAILED, only that worker, until reset.
@@ -396,7 +396,7 @@ T1–T10 and P1–P8 unchanged. Normal and ASan/UBSan 14/14, no new warnings, E2
 * **`protocol-timeout` (60 s)** belongs to 2b (PROTOCOL_CONNECTING) and is not part of 2a-4. The startup timeout
   stays separate from both the stable time and the restart window.
 
-### 2a-4a — exponential restart backoff: committed eef2bac51
+### 2a-4a — exponential restart backoff: committed f66892b6d
 
 `delay = restart-delay · 2^n`, capped at `restart-delay-max` but never less than `restart-delay`.
 * n counts the worker's consecutive unplanned restarts.
@@ -418,7 +418,7 @@ them. Every delay is checked to the millisecond: no start 1 ms before it, exactl
 Nine mutations each fail P10, P11 and/or P12. Real osmo-bsc: 12/12 scripted checks (2, 4, 8 s, shown in
 `show a-worker-pool`; worker 0's pid unchanged). Normal and ASan/UBSan 14/14, E2E 46/46.
 
-### 2a-4b — restart limit: committed ef8b53898
+### 2a-4b — restart limit: committed 637464bd4
 
 `max-restarts <1-32> window <1-86400>` (5, 300) with the semantics above, leading to FAILED (`restart-limit`).
 * The detail names the restarts, the age of the oldest, the limit and the last loss reason.
@@ -440,7 +440,7 @@ survived the first run, so P14 gained the 300 s status check, which now catches 
 `max-restarts 3 window 120`: 13/13 scripted checks (FAILED on the 3rd loss, VTY reset to READY, worker 0's pid
 unchanged). Normal and ASan/UBSan 14/14.
 
-E2E: the first run on ef8b53898 failed one check, "[kill-2] BSC descriptor count unchanged (16, now 15)". The
+E2E: the first run on 637464bd4 failed one check, "[kill-2] BSC descriptor count unchanged (16, now 15)". The
 extra descriptor was in the *baseline*, not afterwards. The baseline is taken right after `pool()` closes a VTY
 connection, and osmo-bsc releases its end only when its event loop handles the EOF. A standalone measurement saw
 that end still open right after close() in 184 of 200 tries. This is a race in the harness, not in the code, and
@@ -465,7 +465,7 @@ afterwards, so the check is unchanged. After the fix: two runs, 46/46 each.
   limit makes it FAILED.
 * The worker-level `point-code` failure reason (§2) is still not implemented.
 
-### Policy B confirmed; P16: committed 2a8e2e0a4
+### Policy B confirmed; P16: committed 716770f8b
 
 Reviewed after 2a-4 and approved: stable time resets only the backoff exponent. Restart records leave the window only
 by age, or through an operator reset (§3, §8, §11.2; architecture §6). Test-only commit P16:
@@ -475,7 +475,7 @@ by age, or through an operator reset (§3, §8, §11.2; architecture §6). Test-
 * Clearing the record after a stable period (Policy A) fails P16 and P14. Not resetting the backoff fails P16,
   P11 and P14.
 
-### 2a-5 — startup timeout per start: committed 6b36f3301
+### 2a-5 — startup timeout per start: committed f3675ddf4
 
 Each worker has a startup timer for its current process.
 * **Armed** in `link_create()`, which every start (pool start, restart, reset, test start on existing sockets)
@@ -554,12 +554,12 @@ default is now 60 s; an explicit `startup-timeout` still replaces it. The manual
   role only, SUP §4.1). Limitations carried into S2-2 and resolved there: the C8 hook needed a real-binary test (R-2),
   `show startup-config` in inline mode (D-8), and the missing official transcript runner (D-10).
 * **S2-2** (single read, worker snapshots, legacy mode): steps 1–8 implemented and verified, step 9 documentation
-  (`b48979738`), step 10 final verification passed (`9412b2f15`); accepted. Record and results in §14.5.
+  (`ff516df29`), step 10 final verification passed (`6aef4178e`); accepted. Record and results in §14.5.
 * **S2-3** (standalone `bsc-aworker`): stages 1–5 implemented, verified and committed one by one; record in §14.6.
 * **S2-4** (IPC 2.0 and descriptor passing): stages 1–4 implemented, verified and committed one by one; record in
   §14.7.
 * **S2-5** (sessions, control/data split, fencing, operator channel): stages 1–6 implemented, verified and committed
-  one by one; record in §14.8. Pushed to `origin` on 2026-11-19 (`b4d890241..5402e1d8a`).
+  one by one; record in §14.8. Pushed to `origin` on 2026-11-19 (`9c4c201bd..a6ecae35b`).
 * **S2-6** (detached-worker release, D-S9): stages 1–6 implemented, verified and committed one by one; record in
   §14.9. Local, not pushed.
 * **S2-7** (osmo-bsc session client, `mode supervisor`): stages 1–4 implemented, verified and committed one by one;
@@ -567,17 +567,17 @@ default is now 60 s; an explicit `startup-timeout` still replaces it. The manual
 * **S2-8** (final fault-tolerance validation): verification only, no code change; record in §14.11. Local, not
   pushed.
 * **S3-1** (2a-6 worker ECHO, both modes): implemented and verified; record in §14.12. Local, not pushed.
-* **Commits:** `15c749359` "aworker: implement shared config and worker snapshots" (S1, S2-1 and S2-2 steps 1–6),
-  `5f4483f0c` "aworker: integrate snapshots with pool workers" (step 7), `b4d890241` "aworker: record the config path
+* **Commits:** `d4ad45186` "aworker: implement shared config and worker snapshots" (S1, S2-1 and S2-2 steps 1–6),
+  `dbbabd2b0` "aworker: integrate snapshots with pool workers" (step 7), `9c4c201bd` "aworker: record the config path
   in inline mode (D-8)" (step 8). The first one combines several subphases, against the "one change per commit" rule of
   §13.1, by the project owner's decision: they share files and dependencies, and a split commit would not build.
-  Pushed to `origin` on 2026-11-17 (`e54578f2c..b4d890241`, together with the 2a-1 … 2a-5 commits). The later commits
+  Pushed to `origin` on 2026-11-17 (`c8e45303c..9c4c201bd`, together with the 2a-1 … 2a-5 commits). The later commits
   (S2-2 steps 9–10, S2-3, S2-4, S2-5) were pushed on 2026-11-19; S2-6, S2-7, S2-8 and S3-1 are local.
 
 ## 13. Revised plan: standalone Supervisor (S1 closed; S2 in progress, see §12 and §14)
 
 Architecture, decisions and risks: `PHASE2_SUPERVISOR.md` revision 3, referred to below as SUP. Starting point: HEAD
-`fa01448ea`.
+`6bd6bd5db`.
 
 ### 13.1 Rules for every phase
 
@@ -615,7 +615,7 @@ test peer is built inside S5 (S2-6), not in parallel with earlier phases.
 
 | Phase | Gate (all must hold) |
 |---|---|
-| S1 | P1–P20, T1–T11 and all other suites: output byte-identical to `fa01448ea`. Legacy E2E 46/46. `git diff -M` shows only moves, the callback seam and the parameterisation; reviewed per function against SUP §14.3. `osmo-bsc --help`, `show running-config` and the log output of an E2E run are unchanged (same categories, same prefixes). No change to `.ok` files. |
+| S1 | P1–P20, T1–T11 and all other suites: output byte-identical to `6bd6bd5db`. Legacy E2E 46/46. `git diff -M` shows only moves, the callback seam and the parameterisation; reviewed per function against SUP §14.3. `osmo-bsc --help`, `show running-config` and the log output of an E2E run are unchanged (same categories, same prefixes). No change to `.ok` files. |
 | S2 | Golden-file view tests (SUP §4.3), including every refusal case. The BSC view of an inline configuration parses to the same objects as the equivalent legacy main file. Each worker view parses to the same objects as the equivalent legacy worker file. Canonical document: identical across whitespace and comment changes; different on any value change; explicit defaults in P; BSC-only keys excluded. D-S1 conflict rules (both forms on one worker, mixed pool, file form in supervisor mode, transport command outside worker-owned instances) each refused with a message naming the line. Mutation per rule. |
 | S3 | P1–P20 semantics re-run against the real `bsc-aworker` where the test drives a parent (spawn, isolation, PDEATHSIG on **Supervisor** death (P2/P3), same image (P4), restart policy, FAILED, reset, startup timeout, pool shutdown with GOODBYE and exit 0). Workers parse only their snapshot (shown by modifying `osmo-bsc.cfg` after Supervisor start: restarts unaffected; the CS7_INFO check still active, by mutation). No listening TCP socket (no runtime VTY server, D-S6). Logging per D-S10, including the shared-file line-atomicity test. *(The operator CLI test moves to S4/S2-5, §14.3.)* |
 | S4 | fd passing unit tests: arrives intact; `MSG_CTRUNC`, missing, extra or unexpected descriptors close the link and leak nothing (descriptor counts as in Phase 1 P1); descriptor kept until send completion. Session tests: accept; reject for busy, version and config-mismatch; UNRESPONSIVE never admits a second BSC; CLOSING runs exactly once for every race in SUP §9.1 (mutation: duplicate teardown detected); fencing with confirmed exit admits; unconfirmed or no pidfd refuses; worker ECHO loss affects only that worker; session ECHO loss never touches workers. |
@@ -1011,7 +1011,7 @@ not "do not merge".
 | D-5 | 1 MiB per snapshot (1,048,576 accepted, one more refused, empty refused) | S-7 |
 | D-6 | `--aworker-snapshot-fd N`: N > 2, ≠ `--aworker-fd`, needs `--aworker-fd`, not with `--aworker-config`; strict index 0–15 in this mode only (final decision 5); violations exit 2; N3 unchanged | R-1 (unit test against the real binary and `real_s22.py`) |
 | D-7 | A reset reuses the startup snapshot; a configuration change needs an osmo-bsc restart; logged | P25 |
-| D-8 | `show startup-config` in inline mode | was `fopen(NULL)` ("Can't open configuration file [(null)]"); fixed by recording the path after the BSC view parsed (`b4d890241`); R-3: shows the file read, also after a refused `write file PATH`; R-3b: file form and no pool unchanged |
+| D-8 | `show startup-config` in inline mode | was `fopen(NULL)` ("Can't open configuration file [(null)]"); fixed by recording the path after the BSC view parsed (`9c4c201bd`); R-3: shows the file read, also after a refused `write file PATH`; R-3b: file form and no pool unchanged |
 | D-9 | Real-binary C8 | R-2: every VTY write form and CTRL `write-config-file` refused, file unchanged, nothing written |
 | D-10 | No download; document the missing official transcript runner | scratch runner `vtyrun.py` (see limitations) |
 | D-11 | Inline variant of the external E2E | `run_e2e.py --inline`: 49/49 |
@@ -1066,7 +1066,7 @@ its workers); `real_s22.py` 72/72 normal, 73/73 ASan; E2E legacy 46/46, inline 4
   (cosmetic: there is no file, and the descriptor is already closed then).
 * D-S10 (B2): `wq` mode unverified; the durable shared-file regression test belongs to S2-3.
 
-**Step 10, final verification (2026-11-17/18, HEAD `b48979738`):**
+**Step 10, final verification (2026-11-17/18, HEAD `ff516df29`):**
 * Clean builds of exactly the committed tree (`git archive`, autoreconf, the same configure options as before), normal
   and ASan/UBSan: no compiler warning in A-worker code (the only warning, in `neighbor_ident.c`, is upstream and
   untouched); `make check` 19/19 in both.
@@ -1102,11 +1102,11 @@ detached worker (S2-6), the BSC session client and supervisor mode in osmo-bsc (
 
 | Stage | Content | Commit | Mutations (caught / run) |
 |---|---|---|---|
-| 1 | N4: the SCCP-user API moved unchanged to `aworker_sccp_user.h`; `aworker_pool.h` and `libaworker` without `bsc_sccp_backend.h`; no behaviour change (all outputs, osmo-bsc `--help` and `--vty-ref-xml` byte-identical) | `2cd86852c` | — (no behaviour) |
-| — | test fix: P21 first collects orphans of earlier tests (an ASan-only race, 1 in 8 runs; 20/20 afterwards) | `f1c98eb23` | — |
-| 2 | `aworker_pool_supervisor_read_config()`: single read; `a-worker-pool` with ≥ 1 worker, every worker inline (D-S1); the Supervisor view only (log targets, `a-worker-pool`); no `on-worker-failure shutdown` (D-S8); new test `tests/aworker_supervisor` | `f04ce1041` | 10/10 |
-| 3 | `bsc-aworker` (`aworker_main.c`): Supervisor role (pool, signals, no server, exit codes 0/1/2) and the hidden worker role (B4); linked against `libaworker` and the Osmocom libraries only; new real-binary test `aworker_supervisor_proc_test` | `8dd320179` | 14/15 (A8 equivalent: the pool's `atexit()` handler stops it) |
-| 4 | D-S10/B5: identity prefixes and the program name in `bsc-aworker` only (`--aworker-incarnation`, Supervisor only); FAILED message without the VTY reset hint in the Supervisor; durable shared-file test `tests/aworker_logfile` | `8728fb0d5` | 11/11 |
+| 1 | N4: the SCCP-user API moved unchanged to `aworker_sccp_user.h`; `aworker_pool.h` and `libaworker` without `bsc_sccp_backend.h`; no behaviour change (all outputs, osmo-bsc `--help` and `--vty-ref-xml` byte-identical) | `e0fdee6eb` | — (no behaviour) |
+| — | test fix: P21 first collects orphans of earlier tests (an ASan-only race, 1 in 8 runs; 20/20 afterwards) | `f7ff5089d` | — |
+| 2 | `aworker_pool_supervisor_read_config()`: single read; `a-worker-pool` with ≥ 1 worker, every worker inline (D-S1); the Supervisor view only (log targets, `a-worker-pool`); no `on-worker-failure shutdown` (D-S8); new test `tests/aworker_supervisor` | `bc471e120` | 10/10 |
+| 3 | `bsc-aworker` (`aworker_main.c`): Supervisor role (pool, signals, no server, exit codes 0/1/2) and the hidden worker role (B4); linked against `libaworker` and the Osmocom libraries only; new real-binary test `aworker_supervisor_proc_test` | `00f24fd13` | 14/15 (A8 equivalent: the pool's `atexit()` handler stops it) |
+| 4 | D-S10/B5: identity prefixes and the program name in `bsc-aworker` only (`--aworker-incarnation`, Supervisor only); FAILED message without the VTY reset hint in the Supervisor; durable shared-file test `tests/aworker_logfile` | `afb594cd1` | 11/11 |
 | 5 | documentation (this record, SUP status and as-implemented notes) | (this revision) | — |
 
 **Tests** (`make check`, 22 tests): `aworker_supervisor` (configuration rules, each in a child process),
@@ -1142,9 +1142,9 @@ ATTACH or DETACH (S2-5).
 
 | Stage | Content | Commit | Mutations (caught / run) |
 |---|---|---|---|
-| 1 | protocol 2.0: header version = major (2); HELLO 2.0 extension (minor, boot nonce, incarnation, session_id); minor rule; the link refuses contradicting identities; the pool and `bsc-aworker` workers assert theirs. Documented test change: version 2 valid, HELLO 20 octets longer | `d162723bc` | 11/11 (one after adding the incarnation-mismatch case to `aworker_worker`) |
-| 2 | message classes LINK / CONTROL / DATA / SESSION; per-link class set (default CONTROL + DATA, legacy unchanged); wrong class refused on send, closes on receipt | `20db5779d` | 6/6 |
-| 3 | SCM_RIGHTS: ATTACH (one descriptor) and DETACH; `aworker_ipc_link_send_fd()`, `_take_fd()`, `cfg->fd_passing`; the sender and receiver ownership rules of clarification A | `b1e8e877e` | 15/15 (one after adding the full-queue case) |
+| 1 | protocol 2.0: header version = major (2); HELLO 2.0 extension (minor, boot nonce, incarnation, session_id); minor rule; the link refuses contradicting identities; the pool and `bsc-aworker` workers assert theirs. Documented test change: version 2 valid, HELLO 20 octets longer | `98c605b93` | 11/11 (one after adding the incarnation-mismatch case to `aworker_worker`) |
+| 2 | message classes LINK / CONTROL / DATA / SESSION; per-link class set (default CONTROL + DATA, legacy unchanged); wrong class refused on send, closes on receipt | `21938bec5` | 6/6 |
+| 3 | SCM_RIGHTS: ATTACH (one descriptor) and DETACH; `aworker_ipc_link_send_fd()`, `_take_fd()`, `cfg->fd_passing`; the sender and receiver ownership rules of clarification A | `a8643dedb` | 15/15 (one after adding the full-queue case) |
 | 4 | documentation (this record, SUP §8 as-implemented notes) | (this revision) | — |
 
 **Tests** (`tests/aworker_ipc`): V1–V6 (identity round trip, minor rules, reserved fields, the link's comparison), K1–K4
@@ -1162,7 +1162,7 @@ main process is refused by both. Unchanged: P1–P30, T1–T12, `aworker_supervi
   same port is refused then). They were run afterwards, unchanged, in a private network namespace
   (`busybox unshare -r -n`, own loopback; the lab untouched) against the clean builds below: E2E legacy 46/46,
   inline 49/49; VTY transcripts 5/5 on the normal and the ASan build, 0 sanitizer reports; results as in S2-3.
-* **Final verification** (clean `git archive` builds of `8ec333b34`, normal and ASan): `make check` 22/22 on both;
+* **Final verification** (clean `git archive` builds of `58edef8c6`, normal and ASan): `make check` 22/22 on both;
   every A-worker test run directly 3× on both builds, output identical to its golden, 0 sanitizer reports from any
   process; `real_s22.py` PASS on both (normal byte-identical to the S2-2 golden); `osmo-bsc --help` and
   `--vty-ref-xml` identical to S2-3; `bsc-aworker` links no BSC code; harness files and the old build directories
@@ -1186,11 +1186,11 @@ main process is refused by both. Unchanged: P1–P30, T1–T12, `aworker_supervi
 
 | Stage | Content | Commit | Mutations (caught / run) |
 |---|---|---|---|
-| 1 | keys `supervisor-socket`, `session-echo-interval`, `session-echo-misses` (written only when set); canonical document and exact comparison (`aworker_canon.c`) | `0c8b8d3c7` | 15/15 (one after adding a case) |
-| 2 | IPC: roles Supervisor/client; STATE (control); SESSION_OPEN/ACCEPT/REJECT/CLOSE, WORKER_UP/DOWN/STATE, OP_REQUEST/RESULT (session class); TEXT | `6ec6acc21` | 15/15 (two after adding boundary cases) |
-| 3 | `bsc-aworker` workers: control link, ATTACH/DETACH, data link per session, minimal detach; osmo-bsc's workers unchanged | `92e725f1a` | 15/15 (one after adding the legacy worker case) |
-| 4 | the Supervisor's session socket (N5), session state machine, attach flow, session ECHO, fencing, operator operations | `ba5f36fd9` | 18/21; E8, E20 equivalent, E10 not observable (below) |
-| 5 | operator client `bsc-aworker --control PATH status \| reset-worker N \| fence-session \| pool-shutdown` | `d3754a59c` | 7/7 |
+| 1 | keys `supervisor-socket`, `session-echo-interval`, `session-echo-misses` (written only when set); canonical document and exact comparison (`aworker_canon.c`) | `77fb59d7b` | 15/15 (one after adding a case) |
+| 2 | IPC: roles Supervisor/client; STATE (control); SESSION_OPEN/ACCEPT/REJECT/CLOSE, WORKER_UP/DOWN/STATE, OP_REQUEST/RESULT (session class); TEXT | `982a7977b` | 15/15 (two after adding boundary cases) |
+| 3 | `bsc-aworker` workers: control link, ATTACH/DETACH, data link per session, minimal detach; osmo-bsc's workers unchanged | `75c7c354e` | 15/15 (one after adding the legacy worker case) |
+| 4 | the Supervisor's session socket (N5), session state machine, attach flow, session ECHO, fencing, operator operations | `f31068683` | 18/21; E8, E20 equivalent, E10 not observable (below) |
+| 5 | operator client `bsc-aworker --control PATH status \| reset-worker N \| fence-session \| pool-shutdown` | `8db54ff82` | 7/7 |
 | 6 | documentation (this record; SUP §4.6, §5.2, §8.1, §9 as implemented) | (this revision) | — |
 
 **Tests added:** `tests/aworker_canon` (N1–N8: both readers give the same document; defaults explicit; formatting,
@@ -1243,23 +1243,23 @@ builds were rebuilt, and the re-run was repeated detached. Nothing committed was
 * `tests/aworker_cfg_write` (S2-2) fails when TMPDIR is long (about 70 characters): VTY's refusal text no longer
   fits what the test reads. Pre-existing (the S2-4 binary fails the same way); `make check` does not set TMPDIR.
 
-**Final verification** (clean `git archive` builds of `a9f13caf4`, normal and ASan): no compiler warnings; `make check`
+**Final verification** (clean `git archive` builds of `53b7ac919`, normal and ASan): no compiler warnings; `make check`
 25/25 on both; every A-worker test (13) run directly 3× on both builds, output identical to its golden, 0 sanitizer
 reports from any process; `real_s22.py` PASS on both (normal byte-identical to the S2-2 golden); VTY transcripts 5/5 on
 both, 0 sanitizer reports; E2E legacy 46/46 and inline 49/49 (network namespace, `run_in_netns.sh`; check lines as in
 S2-4); osmo-bsc `--help` identical to S2-4, `--vty-ref-xml` only adds the four new pool commands; `bsc-aworker` links
 no BSC code; harness files and the old build directories unchanged. A first pass found the session test's socket paths
-too long for a long TMPDIR (test fix `a9f13caf4`).
+too long for a long TMPDIR (test fix `53b7ac919`).
 
 ### 14.9 S2-6 implementation record (detached-worker release, D-S9)
 
 | Stage | Content | Commit | Mutations (caught / run) |
 |---|---|---|---|
-| 1 | key `detach-release-timeout-ms` (no default until D-S9; required with a socket); canonical document version 2; STATE carries the detach report (SUP §10.2 counters) | `7ffb306f6` | 8/8 (one after adding a case) |
-| 2 | the worker's DETACHING sequence (SUP §10.1): connection tracking, stop accepting, release per state, the window, unbind at its end, report | `1b33f0f68` | 7/7 |
-| 3 | `tests/aworker_detach`: M3UA/SCCP test peer and the plan §13.4 cases | `b4c7abdd1` | 11/12 for the release classification (one after adding A4); J2 equivalent (below) |
-| 4 | D-S9 measurement series; test peer without Nagle | `560b9972c` | — |
-| 5 | D-S9 decided: default 2000 ms; canonical document version 3 | `fcbb89968` | 6/6 |
+| 1 | key `detach-release-timeout-ms` (no default until D-S9; required with a socket); canonical document version 2; STATE carries the detach report (SUP §10.2 counters) | `fc9817aed` | 8/8 (one after adding a case) |
+| 2 | the worker's DETACHING sequence (SUP §10.1): connection tracking, stop accepting, release per state, the window, unbind at its end, report | `72c76b6e4` | 7/7 |
+| 3 | `tests/aworker_detach`: M3UA/SCCP test peer and the plan §13.4 cases | `2bb5bab97` | 11/12 for the release classification (one after adding A4); J2 equivalent (below) |
+| 4 | D-S9 measurement series; test peer without Nagle | `0a3854280` | — |
+| 5 | D-S9 decided: default 2000 ms; canonical document version 3 | `180ea0e81` | 6/6 |
 | 6 | documentation (this record; SUP §10 as implemented) | (this revision) | — |
 
 **The DETACHING sequence as implemented** (split-link workers; `aworker.c`): on DETACH, or the data link's EOF or
@@ -1320,9 +1320,9 @@ exit instead of reattaching. A second BSC against a live session keeps trying an
 
 | Stage | Content | Commit | Mutations (caught / run) |
 |---|---|---|---|
-| 1 | `mode (legacy\|supervisor)` in `a-worker-pool` (default legacy, written only when supervisor); osmo-bsc's rules for supervisor mode (`aworker_pool_client_check()`: inline form, `supervisor-socket`, `on-worker-failure restart`); canonical document version 4 (P carries the mode) | `73a2e11ea` | 8/8 |
-| 2 | client-mode pool (WORKER_UP data links; READY after the data handshake and the cs7 check; WORKER_DOWN/data EOF/session end → users unavailable; stop without GOODBYE) and the session client (`aworker_client.c`: connect with backoff 1–30 s, SESSION_OPEN with the document memfd, reject handling as decided, ECHO the Supervisor (log only), reconnect, SESSION_CLOSE at stop) | `654ba8132` | 7/9; N4, N8 covered by the data links' end (below) |
-| 3 | osmo-bsc: supervisor mode instead of `aworker_pool_start()` (no fork; `-D` possible), `aworker_client_stop()` at the end; `a-worker-pool reset worker N` forwarded to the Supervisor | `7f09a94a6` | 4/4 (against the real binaries) |
+| 1 | `mode (legacy\|supervisor)` in `a-worker-pool` (default legacy, written only when supervisor); osmo-bsc's rules for supervisor mode (`aworker_pool_client_check()`: inline form, `supervisor-socket`, `on-worker-failure restart`); canonical document version 4 (P carries the mode) | `9d4f31b6b` | 8/8 |
+| 2 | client-mode pool (WORKER_UP data links; READY after the data handshake and the cs7 check; WORKER_DOWN/data EOF/session end → users unavailable; stop without GOODBYE) and the session client (`aworker_client.c`: connect with backoff 1–30 s, SESSION_OPEN with the document memfd, reject handling as decided, ECHO the Supervisor (log only), reconnect, SESSION_CLOSE at stop) | `45cf20871` | 7/9; N4, N8 covered by the data links' end (below) |
+| 3 | osmo-bsc: supervisor mode instead of `aworker_pool_start()` (no fork; `-D` possible), `aworker_client_stop()` at the end; `a-worker-pool reset worker N` forwarded to the Supervisor | `2b71c3029` | 4/4 (against the real binaries) |
 | 4 | documentation (this record; SUP as implemented) | (this revision) | — |
 
 **Tests:**
@@ -1388,7 +1388,7 @@ network-namespace wrapper. It has three scenarios:
 * `health`: session health, fencing, the Supervisor stopped, a restart inside the detach window;
 * `stress`: 20 BSC kill/terminate/fence cycles with descriptor accounting, and races.
 
-Binaries: clean `git archive` builds of `71f199b5c` (normal and ASan). S2-8 changed no code; that commit is the
+Binaries: clean `git archive` builds of `b92860f18` (normal and ASan). S2-8 changed no code; that commit is the
 code under test.
 
 **Gate results** (evidence: `~/dev/osmo-bsc-a-worker-recheck/s2-8/gate1/`):
@@ -1515,7 +1515,7 @@ All times are on loopback in one host. The last two rows measure the virtual rad
   no session exists, the BSC waiting for a Supervisor with a stale socket.
 * **Endurance:** no descriptor growth over 20 cycles; CLOSING exactly once per session.
 * **Shutdowns:** planned BSC stop and planned pool shutdown; D-S12 has no false alarms.
-* **Legacy mode:** unchanged (S2-7 final verification of `71f199b5c`; repeated on the S2-8 commit, see "Final
+* **Legacy mode:** unchanged (S2-7 final verification of `b92860f18`; repeated on the S2-8 commit, see "Final
   verification" below).
 
 *Covered only by unit or scripted-process tests:*
@@ -1548,7 +1548,7 @@ All times are on loopback in one host. The last two rows measure the virtual rad
 * **Not in `make check`:** `real_s28.py` needs the whole Osmocom stack and the network namespace.
 * **No DevOps work** (systemd, deployment, CI) was done or is implied (SUP §15).
 
-**Final verification** (clean `git archive` builds of `d50385df5`, the S2-8 record, normal and ASan; evidence:
+**Final verification** (clean `git archive` builds of `a68de0e97`, the S2-8 record, normal and ASan; evidence:
 `~/dev/osmo-bsc-a-worker-recheck/s2-8/final/`):
 * **Build and unit level:**
   * no compiler warnings;

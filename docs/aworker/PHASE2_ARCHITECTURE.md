@@ -1,9 +1,9 @@
 # A-worker pool, Phase 2: architecture investigation and design
 
-Status: **proposal for review**. Nothing in this document is implemented. Phase 1 is committed as `e54578f2c` on
+Status: **proposal for review**. Nothing in this document is implemented. Phase 1 is committed as `c8e45303c` on
 `a-worker-pool` (unpushed).
 
-> **Revision note: current target architecture (after 2a-5, HEAD `fa01448ea`).** The **current target** for BSC
+> **Revision note: current target architecture (after 2a-5, HEAD `6bd6bd5db`).** The **current target** for BSC
 > crash survival is `PHASE2_SUPERVISOR.md` (revision 3):
 > * a standalone Supervisor executable `bsc-aworker` (`src/a-worker/`) owns the worker lifecycle;
 > * `osmo-bsc` is a separate client process;
@@ -33,7 +33,7 @@ Baseline inspected:
 
 | Component | Version / commit | Where |
 |---|---|---|
-| osmo-bsc (`a-worker-pool`) | `e54578f2c` = Phase 1 on top of `1c880676a`, which is 4 commits on the 1.15.0 pin `1a2627f61` | `~/dev/osmo-bsc-a-worker-pool` |
+| osmo-bsc (`a-worker-pool`) | `c8e45303c` = Phase 1 on top of `8b40077bc`, which is 4 commits on the 1.15.0 pin `1a2627f61` | `~/dev/osmo-bsc-a-worker-pool` |
 | libosmo-sigtran (contains SCCP; there is no separate libosmo-sccp any more) | 2.3.0 | `~/dev/gsm/libs/libosmo-sigtran` |
 | libosmo-netif | 1.8.0 | `~/dev/gsm/libs/libosmo-netif` |
 | libosmocore | 1.14.2 | `~/dev/gsm/libs/libosmocore` |

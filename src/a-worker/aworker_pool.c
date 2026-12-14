@@ -1583,7 +1583,7 @@ static void child_exec_worker(unsigned int idx, const char *cfg_file, int snap_f
 	char fdstr[16], idxstr[16], snapstr[16], incstr[16];
 	unsigned int n = 0, i, j;
 	int keep[3], n_keep = 0;
-	int flags;
+	int flags, std;
 
 	/* Die with the main process, whatever happens to it -- including SIGKILL, which leaves no chance to
 	 * send GOODBYE. This survives the execv() below. */
@@ -1603,6 +1603,22 @@ static void child_exec_worker(unsigned int idx, const char *cfg_file, int snap_f
 		if (null_fd >= 0 && null_fd != old) {
 			dup2(null_fd, old);
 			close(null_fd);
+		}
+	}
+	/* The standard streams reach the worker whatever the main process did with them: libosmocore 1.12.1 (the
+	 * laboratory baseline) marks every descriptor it registers close-on-exec, and 'log stderr' registers
+	 * descriptor 2. Without this a worker would start with no stderr -- its log lost, and its next descriptor (a
+	 * socket) taking number 2. A closed one gets /dev/null. Only this process' descriptor flags change. */
+	for (std = 0; std <= 2; std++) {
+		flags = fcntl(std, F_GETFD);
+		if (flags >= 0) {
+			fcntl(std, F_SETFD, flags & ~FD_CLOEXEC);
+		} else {
+			int null_fd = open("/dev/null", O_RDWR);
+			if (null_fd >= 0 && null_fd != std) {
+				dup2(null_fd, std);
+				close(null_fd);
+			}
 		}
 	}
 	flags = fcntl(fd, F_GETFD);

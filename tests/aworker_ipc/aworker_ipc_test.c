@@ -1914,10 +1914,12 @@ static void inj_case(const char *what, enum inj_action action)
 
 	switch (action) {
 	case INJ_SHORT:
-		/* closed in sendmsg_cb: no further sendmsg() call, so the remainder was never sent */
+		/* libosmocore 1.12.1 (the laboratory baseline) re-queues the unsent octet silently and sends it as a
+		 * record of its own (a second sendmsg() call); only that completion reaches the link, which closes
+		 * (tx-partial). The worker refuses the fragment (protocol) and delivers neither record. */
 		CHECK(m.closed == 1 && m.ci.reason == AWORKER_IPC_CLOSE_TX_PARTIAL);
-		CHECK(inj.calls == 1 && m.ci.last_written_seq == seq - 1 && m.ci.last_queued_seq == seq + 1);
-		CHECK(w.rx == w_rx_before && w.ci.reason == AWORKER_IPC_CLOSE_PEER_EOF);
+		CHECK(inj.calls == 2 && m.ci.last_written_seq == seq - 1 && m.ci.last_queued_seq == seq + 1);
+		CHECK(w.rx == w_rx_before && w.ci.reason == AWORKER_IPC_CLOSE_PROTOCOL);
 		break;
 	case INJ_EMSGSIZE:
 		CHECK(m.closed == 1 && m.ci.reason == AWORKER_IPC_CLOSE_TX_ERROR && m.ci.err == -EMSGSIZE);
@@ -1925,6 +1927,12 @@ static void inj_case(const char *what, enum inj_action action)
 		CHECK(w.rx == w_rx_before && w.ci.reason == AWORKER_IPC_CLOSE_PEER_EOF);
 		break;
 	case INJ_ZERO:
+		/* libosmocore 1.12.1 reports 0 octets sent as the record's completion (it is not re-queued): the link
+		 * closes (tx-partial), nothing is delivered, the worker sees EOF. */
+		CHECK(m.closed == 1 && m.ci.reason == AWORKER_IPC_CLOSE_TX_PARTIAL && m.ci.err == 0);
+		CHECK(inj.calls == 1 && m.ci.last_written_seq == seq - 1);
+		CHECK(w.rx == w_rx_before && w.ci.reason == AWORKER_IPC_CLOSE_PEER_EOF);
+		break;
 	case INJ_EAGAIN:
 		/* osmo_io re-queued the complete record: both arrive once, intact and in order */
 		CHECK(m.closed == 0 && w.closed == 0);

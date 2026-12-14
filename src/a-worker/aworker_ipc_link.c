@@ -209,6 +209,7 @@ static int queue_record(struct aworker_ipc_link *link, struct msgb *msg, int fd)
 		memcpy(CMSG_DATA(cm), &fd, sizeof(int));
 	}
 	aworker_ipc_frame_set_seq(msgb_data(msg), seq);
+	msg->l1h = msgb_data(msg);	/* where the record starts: see handle_tx_done() */
 	/* MSG_NOSIGNAL is passed for completeness only: the pinned libosmocore drops these flags, see the header.
 	 * osmo_io copies the control buffer (the descriptor's number) now; the kernel takes the descriptor only when
 	 * the record is actually sent, so fd stays open until then. */
@@ -481,9 +482,13 @@ static void handle_tx_done(struct aworker_ipc_link *link, int res, struct msgb *
 		link_fail(link, AWORKER_IPC_CLOSE_TX_ERROR, res);
 		return;
 	}
-	if (res != (int)msgb_length(msg)) {
-		/* Not possible for an AF_UNIX SOCK_SEQPACKET socket, but osmo_io would re-queue the remainder of the
-		 * record after this call-back returns. Closing the osmo_io_fd here guarantees it is never sent. */
+	if (msgb_data(msg) != msg->l1h || res != (int)msgb_length(msg)) {
+		/* Not whole, or not from the record's start: not possible for an AF_UNIX SOCK_SEQPACKET socket, which
+		 * sends a record whole or not at all. Should a send still come back short, libosmocore >= 1.13 reports it
+		 * here and re-queues the remainder only after this call-back: closing now means it is never sent. The
+		 * laboratory's libosmocore 1.12.1 re-queues the remainder silently and reports only its completion: it has
+		 * gone out as a record of its own then, which the peer's framing check refuses (the peer closes:
+		 * 'protocol'). Either way this link closes, and no partial record is ever delivered. */
 		link_fail(link, AWORKER_IPC_CLOSE_TX_PARTIAL, res);
 		return;
 	}

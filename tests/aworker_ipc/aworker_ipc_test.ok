@@ -224,15 +224,15 @@ L13: unsuitable file descriptors
   ident with a control character: -EINVAL
 L14-L19: send failures injected below osmo_io
  L14: sendmsg() accepts all but one octet
+  injected=1, sendmsg() calls on the fd=2, record seq 3
+  main closed 1 time(s): tx-partial, err=1, last_written_seq=2, last_queued_seq=4
+  worker received 0 of the 2 records
+  worker closed 1 time(s): protocol, err=frame-too-short, last_written_seq=1, last_queued_seq=1
+ L15: sendmsg() returns 0 once
   injected=1, sendmsg() calls on the fd=1, record seq 3
-  main closed 1 time(s): tx-partial, err=24, last_written_seq=2, last_queued_seq=4
+  main closed 1 time(s): tx-partial, err=0, last_written_seq=2, last_queued_seq=4
   worker received 0 of the 2 records
   worker closed 1 time(s): peer-eof, err=0, last_written_seq=1, last_queued_seq=1
- L15: sendmsg() returns 0 once
-  injected=1, sendmsg() calls on the fd=3, record seq 3
-  main still ready
-  worker received 2 of the 2 records
-  worker last record: seq=4 data[0]=0x30
  L16: sendmsg() fails with EAGAIN once
   injected=1, sendmsg() calls on the fd=3, record seq 3
   main still ready

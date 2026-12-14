@@ -571,18 +571,23 @@ static void sup_stop(struct sup *s, bool report)
 		printf("  SIGTERM: both workers got GOODBYE and exited 0 by themselves; the Supervisor exited 0\n");
 }
 
-/* How often text names osmo-bsc, not counting source file names in a path below a directory 'osmo-bsc-...' (lines
- * logged before a worker applied its logging configuration show the file name, and the worktree's directory may be
- * called so). */
+/* How often text names osmo-bsc, not counting it inside a path: lines logged before a worker applied its logging
+ * configuration show the source file name, and the Supervisor logs the executable's path; a build directory may be
+ * called anything with 'osmo-bsc' in it. */
 static unsigned int names_osmo_bsc(const char *text)
 {
 	unsigned int n = 0;
 	const char *at;
 
 	for (at = strstr(text, "osmo-bsc"); at; at = strstr(at + 1, "osmo-bsc")) {
-		const char *slash = strchr(at, '/'), *space = strpbrk(at, " \n");
-		if (at > text && at[-1] == '/' && slash && (!space || slash < space))
-			continue;	/* a directory in a path */
+		/* the word it stands in (up to blanks or quotes): one with a '/' is a path, wherever in it the name is */
+		const char *b = at, *e = at;
+		while (b > text && !strchr(" \t\n'", b[-1]))
+			b--;
+		while (*e && !strchr(" \t\n'", *e))
+			e++;
+		if (memchr(b, '/', e - b))
+			continue;
 		n++;
 	}
 	return n;

@@ -81,6 +81,7 @@
 struct aworker_session_test_hooks {
 	unsigned int detach_delay_ms;	/*!< send CLOSING's DETACHes this much later (detach-delay-ms=N) */
 	bool no_pidfd;			/*!< as if pidfd_open() failed (no-pidfd) */
+	bool no_proc_identity;		/*!< as if the BSC's start time were unreadable (no-proc-identity) */
 	int fence_signal;		/*!< the signal fencing sends; -1: SIGKILL (fence-signal=N; 0: none) */
 	long peer_uid;			/*!< the uid accepted besides root; -1: our effective uid (peer-uid=N) */
 };

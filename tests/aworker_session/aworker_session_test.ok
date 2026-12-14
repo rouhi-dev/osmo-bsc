@@ -65,7 +65,9 @@ X9: the BSC is SIGKILLed: each worker sees EOF on its data link by itself (DETAC
 X9b: SESSION_OPEN while the last session is CLOSING (its DETACHes delayed): busy
   a new BSC: busy (the last session is CLOSING)
   then the delayed DETACHes close the workers' data links: CLOSED
-X12: fencing refused without a pidfd: the session is left as it is
+X12: fencing without a pidfd: SIGKILL by pid + start time, exit confirmed
+  FENCE_SESSION: rc 0, fenced (exit confirmed, or its EOF first)
+X12b: fencing refused with neither a pidfd nor a start time: the session is left as it is
   FENCE_SESSION: rc -95 (not supported)
 X13: fencing not confirmed: FENCE_FAILED, nothing admitted
   FENCE_SESSION: rc -110 (FENCE_FAILED)

@@ -216,6 +216,8 @@ static void handle_options(int argc, char **argv)
 				g_th.detach_delay_ms = atoi(optarg + 16);
 			else if (!strcmp(optarg, "no-pidfd"))
 				g_th.no_pidfd = true;
+			else if (!strcmp(optarg, "no-proc-identity"))
+				g_th.no_proc_identity = true;
 			else if (!strncmp(optarg, "fence-signal=", 13))
 				g_th.fence_signal = atoi(optarg + 13);
 			else if (!strncmp(optarg, "peer-uid=", 9))

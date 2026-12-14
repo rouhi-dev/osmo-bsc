@@ -49,6 +49,19 @@
 #include <osmocom/bsc/aworker_pool_internal.h>
 #include <osmocom/bsc/aworker_session.h>
 
+/* The pidfd system calls (Linux >= 5.1 / 5.3) have the same numbers on every architecture. Ubuntu 18.04's C library
+ * (glibc 2.27) does not name them; on a kernel without them they fail (ENOSYS), and fencing identifies the BSC by its
+ * pid and start time instead (proc_starttime()). */
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+
+/* Without a pidfd, how often a fenced BSC's exit is looked for. */
+#define AWORKER_SESSION_EXIT_POLL_MS	20
+
 #ifndef F_GET_SEALS
 #define F_GET_SEALS	1034
 #endif
@@ -128,8 +141,10 @@ static struct {
 	struct conn *conn;		/* the session's BSC, while ACTIVE/UNRESPONSIVE/FENCING */
 	pid_t pid;
 	uid_t uid;
-	int pidfd;
+	int pidfd;			/* the BSC's pidfd (kernel >= 5.3), else -1 */
+	unsigned long long starttime;	/* the BSC's start time (/proc/<pid>/stat), else 0 */
 	struct osmo_fd pidofd;
+	struct osmo_timer_list exit_timer; /* without a pidfd: looks for the fenced BSC's exit */
 	bool fence_failed;
 	char fence_why[160];
 	struct conn *fence_op;		/* the operator waiting for the fence's outcome */
@@ -433,8 +448,36 @@ static const struct aworker_pool_session_hooks session_hooks = {
  * The session state machine
  ***********************************************************************/
 
+/* The start time of process pid (/proc/<pid>/stat field 22, clock ticks since boot). Together with the pid it identifies
+ * one process: a later process with the same pid has a later start time. \returns 0 if it cannot be read, or if the
+ * process has exited (a zombie, or gone). */
+static unsigned long long proc_starttime(pid_t pid)
+{
+	char path[32], buf[1024], state, *p;
+	unsigned long long st;
+	ssize_t n;
+	int fd;
+
+	snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = '\0';
+	/* "pid (comm) state ppid ...": comm may contain anything, so the fields are counted from its last ')' */
+	p = strrchr(buf, ')');
+	if (!p || sscanf(p + 1, " %c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu",
+			 &state, &st) != 2)
+		return 0;
+	return state == 'Z' || state == 'X' ? 0 : st;
+}
+
 static void pidfd_release(void)
 {
+	osmo_timer_del(&g_s.exit_timer);
 	if (g_s.pidofd.fd >= 0) {
 		osmo_fd_unregister(&g_s.pidofd);
 		g_s.pidofd.fd = -1;
@@ -561,22 +604,40 @@ static void fence_timer_cb(void *data)
 	fence_fail(why);
 }
 
-static int pidfd_cb(struct osmo_fd *ofd, unsigned int what)
+static void exit_confirmed(void)
 {
 	char why[64];
 
-	/* Readable: the process has exited. */
 	snprintf(why, sizeof(why), "BSC pid %ld exit confirmed", (long)g_s.pid);
-	osmo_fd_unregister(ofd);
-	ofd->fd = -1;
 	if (g_s.state == S_FENCING)
 		session_close(why);
+}
+
+static int pidfd_cb(struct osmo_fd *ofd, unsigned int what)
+{
+	/* Readable: the process has exited. */
+	osmo_fd_unregister(ofd);
+	ofd->fd = -1;
+	exit_confirmed();
 	return 0;
+}
+
+/* Without a pidfd: the fenced BSC has exited once its pid no longer has its start time. */
+static void exit_timer_cb(void *data)
+{
+	if (g_s.state != S_FENCING)
+		return;
+	if (proc_starttime(g_s.pid) != g_s.starttime) {
+		exit_confirmed();
+		return;
+	}
+	osmo_timer_schedule(&g_s.exit_timer, 0, AWORKER_SESSION_EXIT_POLL_MS * 1000);
 }
 
 static void fence(struct conn *op)
 {
 	int sig = g_s.th.fence_signal >= 0 ? g_s.th.fence_signal : SIGKILL;
+	long rc;
 
 	if (g_s.state == S_FENCING && !g_s.fence_failed) {
 		op_result(op, AWORKER_IPC_OP_FENCE_SESSION, -EBUSY, "session %u: fencing is in progress", g_s.id);
@@ -587,10 +648,11 @@ static void fence(struct conn *op)
 			  get_value_string(sess_state_names, g_s.state));
 		return;
 	}
-	if (g_s.pidfd < 0) {
-		LOGS(LOGL_ERROR, "session %u: fencing refused: no pidfd of BSC pid %ld\n", g_s.id, (long)g_s.pid);
-		op_result(op, AWORKER_IPC_OP_FENCE_SESSION, -ENOTSUP, "session %u cannot be fenced: there is no pidfd of"
-			  " BSC pid %ld (fencing refused; the session is unchanged)", g_s.id, (long)g_s.pid);
+	if (g_s.pidfd < 0 && !g_s.starttime) {
+		LOGS(LOGL_ERROR, "session %u: fencing refused: BSC pid %ld has neither a pidfd nor a known start time\n",
+		     g_s.id, (long)g_s.pid);
+		op_result(op, AWORKER_IPC_OP_FENCE_SESSION, -ENOTSUP, "session %u cannot be fenced: BSC pid %ld has neither"
+			  " a pidfd nor a known start time (fencing refused; the session is unchanged)", g_s.id, (long)g_s.pid);
 		return;
 	}
 	LOGS(LOGL_NOTICE, "session %u: FENCING BSC pid %ld (signal %d)\n", g_s.id, (long)g_s.pid, sig);
@@ -598,14 +660,22 @@ static void fence(struct conn *op)
 	g_s.fence_failed = false;
 	g_s.fence_op = op;
 	osmo_timer_del(&g_s.echo_timer);
-	if (g_s.pidofd.fd < 0) {
-		osmo_fd_setup(&g_s.pidofd, g_s.pidfd, OSMO_FD_READ, pidfd_cb, NULL, 0);
-		if (osmo_fd_register(&g_s.pidofd) < 0)
-			g_s.pidofd.fd = -1;
+	if (g_s.pidfd >= 0) {
+		if (g_s.pidofd.fd < 0) {
+			osmo_fd_setup(&g_s.pidofd, g_s.pidfd, OSMO_FD_READ, pidfd_cb, NULL, 0);
+			if (osmo_fd_register(&g_s.pidofd) < 0)
+				g_s.pidofd.fd = -1;
+		}
+		rc = syscall(SYS_pidfd_send_signal, g_s.pidfd, sig, NULL, 0);
+	} else {
+		/* The pid is signalled only while it still has the BSC's start time; once that is gone the BSC has
+		 * exited, which the exit timer then confirms. */
+		rc = proc_starttime(g_s.pid) == g_s.starttime ? kill(g_s.pid, sig) : 0;
+		osmo_timer_schedule(&g_s.exit_timer, 0, 0);
 	}
-	if (syscall(SYS_pidfd_send_signal, g_s.pidfd, sig, NULL, 0) < 0) {
+	if (rc < 0) {
 		char why[96];
-		snprintf(why, sizeof(why), "pidfd_send_signal(): %s", strerror(errno));
+		snprintf(why, sizeof(why), "%s(): %s", g_s.pidfd >= 0 ? "pidfd_send_signal" : "kill", strerror(errno));
 		fence_fail(why);
 		return;
 	}
@@ -729,16 +799,16 @@ static void handle_open(struct conn *c, const struct aworker_ipc_msg *m, int fd)
 	}
 	talloc_free(doc);
 
-	/* Admitted. The BSC's identity for fencing: its pid (SO_PEERCRED, at connect time) and a pidfd of it. The
-	 * pidfd is only trusted if the connection is still alive afterwards: a dead peer's end would read as EOF, and its
-	 * pid might be another process' by now. */
+	/* Admitted. The BSC's identity for fencing: its pid (SO_PEERCRED, at connect time) and a pidfd of it, or,
+	 * without pidfds (kernel < 5.3), its start time. Either is only trusted if the connection is still alive
+	 * afterwards: a dead peer's end would read as EOF, and its pid might be another process' by now. */
 	pidfd_release();
-	if (!g_s.th.no_pidfd) {
+	g_s.starttime = g_s.th.no_proc_identity ? 0 : proc_starttime(c->pid);
+	if (!g_s.th.no_pidfd)
 		g_s.pidfd = syscall(SYS_pidfd_open, c->pid, 0);
-		if (g_s.pidfd >= 0 && recv(c->sock, &b, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
-			close(g_s.pidfd);
-			g_s.pidfd = -1;
-		}
+	if (recv(c->sock, &b, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+		pidfd_release();
+		g_s.starttime = 0;
 	}
 	g_s.id = ++g_s.counter;
 	g_s.state = S_ACTIVE;
@@ -750,7 +820,8 @@ static void handle_open(struct conn *c, const struct aworker_ipc_msg *m, int fd)
 	g_s.misses = 0;
 	c->kind = CK_SESSION;
 	LOGS(LOGL_NOTICE, "session %u: ACTIVE (BSC pid %ld, uid %u; fencing %s)\n", g_s.id, (long)c->pid,
-	     (unsigned int)c->uid, g_s.pidfd >= 0 ? "available" : "UNAVAILABLE (no pidfd)");
+	     (unsigned int)c->uid, g_s.pidfd >= 0 ? "available (pidfd)" : g_s.starttime ? "available (pid + start time)"
+	     : "UNAVAILABLE (neither a pidfd nor a start time)");
 	if (aworker_ipc_enc_session_accept(g_s.ctx, &msg, g_s.id, aworker_pool_get()->boot_nonce, pool_num()) == 0)
 		conn_send(c, msg, -1, NULL);
 	osmo_timer_schedule(&g_s.echo_timer, aworker_pool_cfg()->session_echo_interval, 0);
@@ -774,7 +845,8 @@ static void status(struct conn *op)
 	if (g_s.state != S_NONE)
 		ADD(", id %u, BSC pid %ld uid %u", g_s.id, (long)g_s.pid, (unsigned int)g_s.uid);
 	if (session_live())
-		ADD(", fencing %s, ECHO misses %u", g_s.pidfd >= 0 ? "available" : "unavailable", g_s.misses);
+		ADD(", fencing %s, ECHO misses %u", g_s.pidfd >= 0 || g_s.starttime ? "available" : "unavailable",
+		    g_s.misses);
 	if (g_s.state == S_FENCING && g_s.fence_failed)
 		ADD(", FENCE_FAILED: %s", g_s.fence_why);
 	ADD("\nCLOSING entered: %u\n", g_s.closing_entries);
@@ -1020,6 +1092,7 @@ int aworker_session_start(void *ctx, const char *path, const char *doc, size_t d
 	}
 	osmo_timer_setup(&g_s.echo_timer, echo_timer_cb, NULL);
 	osmo_timer_setup(&g_s.fence_timer, fence_timer_cb, NULL);
+	osmo_timer_setup(&g_s.exit_timer, exit_timer_cb, NULL);
 
 	if (!path || path[0] != '/' || strlen(path) >= sizeof(sun.sun_path))
 		return refuse("'%s' is not an absolute path shorter than %zu characters", path ? path : "",

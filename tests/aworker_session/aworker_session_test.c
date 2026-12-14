@@ -59,6 +59,7 @@
 #include <osmocom/bsc/aworker_log.h>
 #include <osmocom/bsc/aworker_pool.h>
 #include "../aworker_test_fds.h"
+#include "../aworker_test_fds.h"
 
 static void *ctx;
 static unsigned int failures;
@@ -1239,6 +1240,7 @@ static void x_races(struct sup *s)
 static void x_fence_variants(void)
 {
 	static const char *const no_pidfd[] = { "no-pidfd", NULL };
+	static const char *const no_identity[] = { "no-pidfd", "no-proc-identity", NULL };
 	static const char *const no_signal[] = { "fence-signal=0", NULL };
 	char t[AWORKER_IPC_MAX_TEXT + 1];
 	struct sup s;
@@ -1246,8 +1248,24 @@ static void x_fence_variants(void)
 	struct cli c2;
 	int rc;
 
-	printf("X12: fencing refused without a pidfd: the session is left as it is\n");
+	/* A kernel without pidfds (< 5.3, e.g. Ubuntu 18.04's 4.15): the BSC's pid + start time identify it. */
+	printf("X12: fencing without a pidfd: SIGKILL by pid + start time, exit confirmed\n");
 	sup_start(&s, g_cfg, "x12", no_pidfd);
+	CHECK(wait_status("worker 1: READY", 15000));
+	bsc_spawn(&b);
+	CHECK(b.accepted);
+	CHECK(wait_status("fencing available", 3000));
+	rc = op(g_sock, AWORKER_IPC_OP_FENCE_SESSION, 0, t, sizeof(t));
+	printf("  FENCE_SESSION: rc %d, %s\n", rc, strstr(t, "exit confirmed") || strstr(t, "connection to the BSC: EOF")
+	       ? "fenced (exit confirmed, or its EOF first)" : t);
+	CHECK(rc == 0 && (strstr(t, "exit confirmed") || strstr(t, "connection to the BSC: EOF")));
+	CHECK(waitpid(b.pid, &rc, 0) == b.pid && WIFSIGNALED(rc) && WTERMSIG(rc) == SIGKILL);
+	b.pid = 0;
+	CHECK(wait_status("session: CLOSED", 5000));
+	sup_stop(&s);
+
+	printf("X12b: fencing refused with neither a pidfd nor a start time: the session is left as it is\n");
+	sup_start(&s, g_cfg, "x12b", no_identity);
 	CHECK(wait_status("worker 1: READY", 15000));
 	bsc_spawn(&b);
 	CHECK(b.accepted);

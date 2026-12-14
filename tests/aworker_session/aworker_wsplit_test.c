@@ -50,6 +50,7 @@
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/aworker_snapshot.h>
+#include "../aworker_test_fds.h"
 
 #define NONCE	0x5a5a00001234abcdULL
 #define INC	3
@@ -243,7 +244,7 @@ static void worker_start_bin_w(struct worker *w, const char *bin, unsigned int i
 		logfd = open(w->log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 		if (logfd < 0 || dup2(logfd, 2) < 0 || dup2(sv[1], 10) < 0 || dup2(w->snap->fd, 11) < 0)
 			_exit(99);
-		close_range(12, ~0U, 0);
+		test_close_fds_from(12);
 		for (int fd = 3; fd < 10; fd++)
 			close(fd);
 		snprintf(fdarg, sizeof(fdarg), "10");

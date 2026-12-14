@@ -44,6 +44,7 @@ $(srcdir)/package.m4: $(top_srcdir)/configure.ac
              } >'$(srcdir)/package.m4'
 
 EXTRA_DIST = \
+	aworker_test_fds.h \
 	testsuite.at \
 	$(srcdir)/package.m4 \
 	$(TESTSUITE) \

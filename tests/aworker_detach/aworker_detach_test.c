@@ -57,6 +57,7 @@
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/aworker_snapshot.h>
+#include "../aworker_test_fds.h"
 
 #define NONCE	0x5a5a00002468aceeULL
 #define PC_BSC	187	/* 0.23.3 */
@@ -759,7 +760,7 @@ static void worker_start(struct worker *w, int window_ms, const char *cs7_extra)
 		logfd = open(w->log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 		if (logfd < 0 || dup2(logfd, 2) < 0 || dup2(sv[1], 10) < 0 || dup2(w->snap->fd, 11) < 0)
 			_exit(99);
-		close_range(12, ~0U, 0);
+		test_close_fds_from(12);
 		for (int fd = 3; fd < 10; fd++)
 			close(fd);
 		execl(g_bin, g_bin, "--aworker-fd", "10", "--aworker-index", "0", "--aworker-snapshot-fd", "11",

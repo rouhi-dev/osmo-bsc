@@ -1490,14 +1490,15 @@ static bool is_kept(int fd, const int *keep, unsigned int n_keep)
 	return false;
 }
 
+/* Linux >= 5.9; the same number on every architecture. Ubuntu 18.04's C library (glibc 2.27) does not name it; on an
+ * older kernel the call fails (ENOSYS) and /proc/self/fd is swept instead. */
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+
 static int sys_close_range(unsigned int first, unsigned int last)
 {
-#ifdef SYS_close_range
 	return (int)syscall(SYS_close_range, first, last, 0);
-#else
-	errno = ENOSYS;
-	return -1;
-#endif
 }
 
 static void close_fds_by_rlimit(const int *keep, unsigned int n_keep)

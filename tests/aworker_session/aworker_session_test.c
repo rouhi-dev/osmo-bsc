@@ -58,6 +58,7 @@
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_log.h>
 #include <osmocom/bsc/aworker_pool.h>
+#include "../aworker_test_fds.h"
 
 static void *ctx;
 static unsigned int failures;
@@ -315,7 +316,7 @@ static void sup_start(struct sup *s, const char *cfg, const char *tag, const cha
 		fd = open("/dev/null", O_RDWR);
 		dup2(fd, 0);
 		dup2(fd, 1);
-		close_range(3, ~0U, 0);
+		test_close_fds_from(3);
 		argv[n++] = g_bin;
 		argv[n++] = "-c";
 		argv[n++] = cfg;
@@ -750,7 +751,7 @@ static void bsc_spawn(struct bsc *b)
 		fd = open("/dev/null", O_RDWR);
 		dup2(fd, 2);
 		dup2(p[1], 9);
-		close_range(10, ~0U, 0);
+		test_close_fds_from(10);
 		for (fd = 3; fd < 9; fd++)
 			close(fd);
 		snprintf(rfd, sizeof(rfd), "9");
@@ -1327,7 +1328,7 @@ static int cli(const char *sock, const char *a1, const char *a2, char *out, size
 		dup2(fd, 1);
 		fd = open(fe, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 		dup2(fd, 2);
-		close_range(3, ~0U, 0);
+		test_close_fds_from(3);
 		if (a2)
 			execl(g_bin, g_bin, "--control", sock, a1, a2, (char *)NULL);
 		else

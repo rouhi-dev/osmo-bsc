@@ -59,6 +59,7 @@
 #include <osmocom/bsc/aworker_log.h>
 #include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/aworker_pool_internal.h>
+#include "../aworker_test_fds.h"
 
 static void *ctx;
 static unsigned int failures;
@@ -303,7 +304,7 @@ static void proc_start(struct proc *p, const char *tag, const char *const argv[]
 		dup2(fd, 1);
 		fd = open(p->log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 		dup2(fd, 2);
-		close_range(3, ~0U, 0);
+		test_close_fds_from(3);
 		execv(argv[0], (char **)argv);
 		_exit(98);
 	}

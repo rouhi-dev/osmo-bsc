@@ -812,7 +812,8 @@ static void part_b(void)
 
 static int parse_text(const char *text)
 {
-	FILE *f = fmemopen((void *)text, strlen(text), "r");
+	/* An empty text from /dev/null: a zero-length fmemopen() fails under the GCC 7 sanitizer runtime. */
+	FILE *f = *text ? fmemopen((void *)text, strlen(text), "r") : fopen("/dev/null", "r");
 	int rc;
 
 	OSMO_ASSERT(f);

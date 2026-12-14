@@ -58,7 +58,10 @@
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_log.h>
 #include <osmocom/bsc/aworker_pool.h>
-#include "../aworker_test_fds.h"
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <linux/unix_diag.h>
 #include "../aworker_test_fds.h"
 
 static void *ctx;
@@ -181,24 +184,48 @@ static unsigned int holders(unsigned long ino, pid_t *out, unsigned int max)
 	return n;
 }
 
-/* The peer inode of a connected AF_UNIX socket inode, from ss(8). 0: not found. */
+/* The peer inode of a connected AF_UNIX socket inode, from the kernel's sock_diag (what ss(8) uses; Linux >= 3.3, no
+ * external tool needed). 0: not found. */
 static unsigned long peer_inode(unsigned long ino)
 {
-	char line[1024];
-	unsigned long a, b, found = 0;
-	FILE *f = popen("ss -xan 2>/dev/null", "r");
+	struct {
+		struct nlmsghdr nlh;
+		struct unix_diag_req req;
+	} q = {
+		.nlh = { .nlmsg_len = sizeof(q), .nlmsg_type = SOCK_DIAG_BY_FAMILY, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP },
+		.req = { .sdiag_family = AF_UNIX, .udiag_states = ~0U, .udiag_show = UDIAG_SHOW_PEER },
+	};
+	static char buf[32768];
+	unsigned long found = 0;
+	bool done = false;
+	int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
 
-	if (!f)
+	if (fd < 0)
 		return 0;
-	while (fgets(line, sizeof(line), f)) {
-		char *star1 = strchr(line, '*');
-		char *star2 = star1 ? strchr(star1 + 1, '*') : NULL;
-		if (!star1 || !star2)
-			continue;
-		if (sscanf(star1 + 1, "%lu", &a) == 1 && sscanf(star2 + 1, "%lu", &b) == 1 && b == ino)
-			found = a;
+	if (send(fd, &q, sizeof(q), 0) != sizeof(q)) {
+		close(fd);
+		return 0;
 	}
-	pclose(f);
+	while (!done) {
+		ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		struct nlmsghdr *h = (struct nlmsghdr *)buf;
+		if (n <= 0)
+			break;
+		for (; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+			struct unix_diag_msg *m = NLMSG_DATA(h);
+			struct rtattr *a = (struct rtattr *)(m + 1);
+			int len = h->nlmsg_len - NLMSG_LENGTH(sizeof(*m));
+			if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+				done = true;
+				break;
+			}
+			for (; RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+				if (a->rta_type == UNIX_DIAG_PEER && *(uint32_t *)RTA_DATA(a) == ino)
+					found = m->udiag_ino;
+			}
+		}
+	}
+	close(fd);
 	return found;
 }
 

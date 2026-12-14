@@ -208,23 +208,23 @@ Part B: views parsed by the real VTY parsers
     cs7 instance 1: point-code 0.23.4
     sccp-address msc0: cs7 instance 0, point-code 0.23.1
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
-    listening sockets: 0
+    instance-1 transport sockets: 0
   Supervisor view:
     parse: ok
-    listening sockets: 0
+    instance-1 transport sockets: 0
   worker 0 view:
     parse: ok
     cs7 instance 0: point-code 0.23.3
       AS m3ua
       ASP asp-a0 (m3ua)
     sccp-address msc0: cs7 instance 0, point-code 0.23.1
-    listening sockets: 0
+    instance-1 transport sockets: 0
   worker 1 view:
     parse: ok
     cs7 instance 1: point-code 0.23.4
       ASP asp-a1 (m3ua)
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
-    listening sockets: 1
+    instance-1 transport sockets: 1
   BSC view == legacy main file: yes
   worker 0 view == legacy worker 0 file: yes
   worker 1 view == legacy worker 1 file: yes
@@ -237,21 +237,21 @@ Part B: views parsed by the real VTY parsers
       ASP asp-a1 (m3ua)
     sccp-address msc0: cs7 instance 0, point-code 0.23.1
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
-    listening sockets: 1
+    instance-1 transport sockets: 1
   worker-only parse error, BSC view:
     parse: ok
     cs7 instance 0: point-code 0.23.3
-    listening sockets: 0
+    instance-1 transport sockets: 0
   worker-only parse error, worker 0 view:
     parse: refused
     cs7 instance 0: point-code 0.23.3
       ASP asp-a0 (m3ua)
-    listening sockets: 0
+    instance-1 transport sockets: 0
   unusable local address, worker 0 view:
     parse: ok
     cs7 instance 0: point-code 0.23.3
       ASP asp-a0 (m3ua)
-    listening sockets: 0
+    instance-1 transport sockets: 0
 Part C: osmo-bsc entry points
   prescan inline consistent: 0
   prescan both forms on one worker: -22
@@ -264,7 +264,7 @@ Part C: osmo-bsc entry points
     cs7 instance 1: point-code 0.23.4
     sccp-address msc0: cs7 instance 0, point-code 0.23.1
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
-    listening sockets: 0
+    instance-1 transport sockets: 0
   read file without a pool:
     parse: ok
     VTY config file: set (write file saves to it)
@@ -272,7 +272,7 @@ Part C: osmo-bsc entry points
     cs7 instance 1: point-code 0.23.4
     sccp-address msc0: cs7 instance 0, point-code 0.23.1
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
-    listening sockets: 0
+    instance-1 transport sockets: 0
   VTY config-file then cs7-instance: -22
   VTY cs7-instance then config-file: -22
   VTY cs7-instance, no ..., config-file: 0
@@ -956,21 +956,21 @@ Part F: the worker-view check (D-13)
     cs7 instance 1: point-code 0.23.4
       ASP asp-a1 (m3ua)
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
-    listening sockets: 1
+    instance-1 transport sockets: 1
     worker 1's view, given to worker 0 (worker 0):
-      check: 2 problem(s), first on line 34; not parsed
+      check: 2 problem(s), first on line 32; not parsed
       cs7 instances afterwards: 0
-    listening sockets: 0
+    instance-1 transport sockets: 0
     worker 1's view with a 'log file' (worker 1):
-      check: 1 problem(s), first on line 36; not parsed
+      check: 1 problem(s), first on line 34; not parsed
       cs7 instances afterwards: 0
-    listening sockets: 0
+    instance-1 transport sockets: 0
     worker 1's view with an 'exit' (worker 1):
-      check: 1 problem(s), first on line 36; not parsed
+      check: 1 problem(s), first on line 34; not parsed
       cs7 instances afterwards: 0
-    listening sockets: 0
+    instance-1 transport sockets: 0
     worker 0's view with worker 1's cs7 instance added (worker 0):
-      check: 1 problem(s), first on line 36; not parsed
+      check: 1 problem(s), first on line 34; not parsed
       cs7 instances afterwards: 0
-    listening sockets: 0
+    instance-1 transport sockets: 0
 PASSED

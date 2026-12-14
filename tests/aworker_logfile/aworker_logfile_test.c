@@ -19,9 +19,11 @@
 /* Decision B2 lets the Supervisor and osmo-bsc append to the same configured 'log file'. This test keeps the evidence
  * for that: NPROC processes each open the same file with log_target_create_file() -- what 'log file FILE' does --
  * and write NLINES lines of 10 to 4000 octets at the same time; afterwards every line must be whole and present
- * exactly once. Both modes of 'log file FILE [nonblocking-io|blocking-io]' are tested (in libosmocore 1.14 both are a
- * stdio stream opened "a", one fputs() + fflush() per message). NOT tested, so no claim is made for them: the 'wq'
- * mode, other filesystems than the one $TMPDIR (or /tmp) is on, longer lines, log rotation, a full disk. */
+ * exactly once. Both modes of the laboratory's libosmocore 1.12.1 'log file FILE [blocking-io]' are tested, selected
+ * as the VTY command selects them: the default, a write queue (one write() per message to an O_APPEND|O_NONBLOCK
+ * descriptor; a remainder that could not be written is queued), and blocking-io, a stdio stream opened "a" (one
+ * fputs() + fflush() per message). A writer must end with nothing left in its queue. NOT tested, so no claim is made
+ * for them: other filesystems than the one $TMPDIR (or /tmp) is on, longer lines, log rotation, a full disk. */
 
 #include <errno.h>
 #include <stdbool.h>
@@ -35,6 +37,7 @@
 #include <osmocom/core/logging.h>
 #include <osmocom/core/talloc.h>
 #include <osmocom/core/utils.h>
+#include <osmocom/core/write_queue.h>
 
 #define NPROC	4
 #define NLINES	2500
@@ -59,7 +62,10 @@ static void writer(const char *path, int p, bool blocking)
 	t = log_target_create_file(path);
 	if (!t)
 		_exit(2);
-	log_target_file_set_nonblock(t, blocking ? 0 : 1);
+	log_tgt_mutex_lock();
+	if ((blocking ? log_target_file_switch_to_stream(t) : log_target_file_switch_to_wqueue(t)) < 0)
+		_exit(2);
+	log_tgt_mutex_unlock();
 	log_set_print_timestamp(t, 0);
 	log_set_print_category(t, 0);
 	log_set_print_category_hex(t, 0);
@@ -78,6 +84,15 @@ static void writer(const char *path, int p, bool blocking)
 		memset(payload, 'a' + p, len);
 		payload[len] = '\0';
 		LOGP(0, LOGL_NOTICE, "P%d:%d:%d:%s\n", p, i, len, payload);
+	}
+	/* Nothing may be left queued (a regular file takes every write() whole); whatever is, is written now, so that
+	 * a line split between write() and the queue shows up as malformed instead of missing. */
+	if (!blocking) {
+		unsigned int queued = t->tgt_file.wqueue ? t->tgt_file.wqueue->current_length : 0;
+		log_tgt_mutex_lock();
+		log_target_file_switch_to_stream(t);
+		log_tgt_mutex_unlock();
+		_exit(queued ? 3 : 0);
 	}
 	_exit(0);
 }
@@ -122,7 +137,7 @@ static unsigned int verify(const char *path, bool *complete, unsigned int *total
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; bool blocking; } modes[] = {
-		{ "default (nonblocking-io)", false },
+		{ "default (write queue)", false },
 		{ "blocking-io", true },
 	};
 	char dir[256], path[300];
@@ -172,7 +187,6 @@ int main(int argc, char **argv)
 		}
 		unlink(path);
 	}
-	printf("  wq: not tested; no claim\n");
 	rmdir(dir);
 	printf("%s\n", failures ? "FAILED" : "PASSED");
 	return failures ? 1 : 0;

@@ -57,6 +57,7 @@
 #include <osmocom/bsc/aworker_cfg_view.h>
 #include <osmocom/bsc/aworker_log.h>
 #include <osmocom/bsc/aworker_pool.h>
+#include <arpa/inet.h>
 
 static void *ctx;
 static char g_dir[256];
@@ -482,7 +483,11 @@ static void part_a(void)
  * Part B: views parsed by the real parsers
  ***********************************************************************/
 
-static unsigned int count_own_listen_sockets(void)
+/* TCP sockets of this process connected (or connecting) to g_port2: the transport of cs7 instance 1's ASP. With the
+ * laboratory's libosmo-sigtran 2.2.1 a BSC (ASP role) cannot configure 'listen' (that came with 2.3.0), so the
+ * evidence that a transport exists in exactly this process is its client socket; this test listens on g_port2 so
+ * that the socket stays (listen_peer()). The inherited listening socket itself (remote port 0) is not counted. */
+static unsigned int count_own_transport_sockets(void)
 {
 	static const char *const tables[] = { "/proc/self/net/tcp", "/proc/self/net/tcp6" };
 	unsigned long inodes[256];
@@ -503,28 +508,37 @@ static unsigned int count_own_listen_sockets(void)
 			inodes[n_inodes++] = strtoul(target + 8, NULL, 10);
 	}
 	closedir(d);
-
 	for (t = 0; t < ARRAY_SIZE(tables); t++) {
 		char line[512];
 		FILE *f = fopen(tables[t], "r");
 		if (!f)
 			continue;
 		while (fgets(line, sizeof(line), f)) {
-			char st[8];
+			char rem[64], st[8], *colon;
 			unsigned long inode;
 			unsigned int i;
-			if (sscanf(line, " %*s %*s %*s %7s %*s %*s %*s %*s %*s %lu", st, &inode) != 2)
+			if (sscanf(line, " %*s %*s %63s %7s %*s %*s %*s %*s %*s %lu", rem, st, &inode) != 3
+			    || !strcmp(st, "0A") || !(colon = strchr(rem, ':')) || strtoul(colon + 1, NULL, 16) != g_port2)
 				continue;
-			if (strcmp(st, "0A"))
-				continue;
-			for (i = 0; i < n_inodes; i++) {
-				if (inodes[i] == inode)
-					count++;
-			}
+			for (i = 0; i < n_inodes; i++)
+				count += inodes[i] == inode;
 		}
 		fclose(f);
 	}
 	return count;
+}
+
+/* The M3UA peer of cs7 instance 1's ASP: a listening TCP socket on 127.0.0.1:g_port2 for the whole test (never
+ * accepted: the kernel completes the connection, which is all the count needs). */
+static void listen_peer(void)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(g_port2),
+				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+
+	OSMO_ASSERT(fd >= 0);
+	OSMO_ASSERT(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+	OSMO_ASSERT(bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(fd, 64) == 0);
 }
 
 /* The objects the parser created, as text (deterministic: no ports, no pids). */
@@ -560,7 +574,7 @@ static void facts(char *out, size_t len)
 			OSMO_STRBUF_PRINTF(sb, "    sccp-address %s: cs7 instance %u, point-code %s\n", addrs[j],
 					   osmo_ss7_instance_get_id(inst), osmo_ss7_pointcode_print(inst, a.pc));
 	}
-	OSMO_STRBUF_PRINTF(sb, "    listening sockets: %u\n", count_own_listen_sockets());
+	OSMO_STRBUF_PRINTF(sb, "    instance-1 transport sockets: %u\n", count_own_transport_sockets());
 }
 
 /* Parse text (a view or a whole file) in a child process. The child prints the parse result and the facts;
@@ -660,9 +674,7 @@ static const char *cfg_real =
 	" sccp-address msc0b\n"
 	"  routing-indicator PC\n"
 	"  point-code 0.23.1\n"
-	" listen m3ua @Q tcp\n"
-	"  local-ip 127.0.0.1\n"
-	" asp asp-a1 @P 0 m3ua tcp\n"
+	" asp asp-a1 @Q 0 m3ua tcp\n"
 	"  remote-ip 127.0.0.1\n"
 	"  local-ip 127.0.0.1\n"
 	"  role asp\n"
@@ -714,9 +726,7 @@ static const char *cfg_legacy_w1 =
 	" sccp-address msc0b\n"
 	"  routing-indicator PC\n"
 	"  point-code 0.23.1\n"
-	" listen m3ua @Q tcp\n"
-	"  local-ip 127.0.0.1\n"
-	" asp asp-a1 @P 0 m3ua tcp\n"
+	" asp asp-a1 @Q 0 m3ua tcp\n"
 	"  remote-ip 127.0.0.1\n"
 	"  local-ip 127.0.0.1\n"
 	"  role asp\n"
@@ -2515,7 +2525,7 @@ static void part_f3(void)
 	t = talloc_asprintf(ctx, "%s exit\n", w1);
 	check_then_parse_in_child("worker 1's view with an 'exit'", t, 1);
 	talloc_free(t);
-	/* worker 0's view with worker 1's cs7 instance (its listen and asp nodes) added */
+	/* worker 0's view with worker 1's cs7 instance (its asp node) added */
 	t = talloc_asprintf(ctx, "%s%s", w0, strstr(w1, "cs7 instance 1\n"));
 	check_then_parse_in_child("worker 0's view with worker 1's cs7 instance added", t, 0);
 	talloc_free(t);
@@ -2554,6 +2564,7 @@ int main(int argc, char **argv)
 	do {
 		g_port2 = free_port();
 	} while (g_port2 == g_port);
+	listen_peer();
 
 	if (argc > 1) {
 		/* Single cases, by name, e.g. "aworker_cfg_view_test D4-SR6 D4-SR1". Without arguments: everything. */

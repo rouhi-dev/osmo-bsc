@@ -19,7 +19,7 @@
 /* W: the real aworker_run(), in a child process of its own, with this process as its main process on the IPC link.
  *    What the child does is recorded through test-only wraps (-Wl,--wrap, see Makefile.am): whether the configuration
  *    was parsed at all, whether the snapshot descriptor was already closed then, and what exists afterwards (cs7
- *    instances, ASPs, listening sockets) -- also when it exits (atexit()). Transports use TCP on 127.0.0.1 with ports
+ *    instances, ASPs, instance-1 transport sockets) -- also when it exits (atexit()). Transports use TCP on 127.0.0.1 with ports
  *    free when the test starts; nothing outside this host is contacted.
  * R-1: the real osmo-bsc binary (argv[1], or ../../src/osmo-bsc/osmo-bsc from the test's build directory) with the
  *    worker options: every invalid snapshot-mode combination exits 2; the legacy ones behave as before. */
@@ -65,6 +65,7 @@
 #include <osmocom/bsc/aworker_log.h>
 #include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/aworker_snapshot.h>
+#include <arpa/inet.h>
 
 static void *ctx;
 static char g_dir[256];
@@ -126,8 +127,11 @@ static char *ports(const char *text)
 	return out;
 }
 
-/* Listening TCP sockets of this process. */
-static unsigned int count_own_listen_sockets(void)
+/* TCP sockets of this process connected (or connecting) to g_port2: the transport of cs7 instance 1's ASP. With the
+ * laboratory's libosmo-sigtran 2.2.1 a BSC (ASP role) cannot configure 'listen' (that came with 2.3.0), so the
+ * evidence that a transport exists in exactly this process is its client socket; this test listens on g_port2 so
+ * that the socket stays (listen_peer()). The inherited listening socket itself (remote port 0) is not counted. */
+static unsigned int count_own_transport_sockets(void)
 {
 	static const char *const tables[] = { "/proc/self/net/tcp", "/proc/self/net/tcp6" };
 	unsigned long inodes[256];
@@ -154,10 +158,11 @@ static unsigned int count_own_listen_sockets(void)
 		if (!f)
 			continue;
 		while (fgets(line, sizeof(line), f)) {
-			char st[8];
+			char rem[64], st[8], *colon;
 			unsigned long inode;
 			unsigned int i;
-			if (sscanf(line, " %*s %*s %*s %7s %*s %*s %*s %*s %*s %lu", st, &inode) != 2 || strcmp(st, "0A"))
+			if (sscanf(line, " %*s %*s %63s %7s %*s %*s %*s %*s %*s %lu", rem, st, &inode) != 3
+			    || !strcmp(st, "0A") || !(colon = strchr(rem, ':')) || strtoul(colon + 1, NULL, 16) != g_port2)
 				continue;
 			for (i = 0; i < n_inodes; i++)
 				count += inodes[i] == inode;
@@ -165,6 +170,19 @@ static unsigned int count_own_listen_sockets(void)
 		fclose(f);
 	}
 	return count;
+}
+
+/* The M3UA peer of cs7 instance 1's ASP: a listening TCP socket on 127.0.0.1:g_port2 for the whole test (never
+ * accepted: the kernel completes the connection, which is all the count needs). */
+static void listen_peer(void)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(g_port2),
+				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+
+	OSMO_ASSERT(fd >= 0);
+	OSMO_ASSERT(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+	OSMO_ASSERT(bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(fd, 64) == 0);
 }
 
 /***********************************************************************
@@ -224,8 +242,8 @@ int __wrap_vty_read_config_filep(FILE *confp, void *priv)
 	g_child.parses++;
 	child_report("parse started; snapshot descriptor %s then\n", snap_state());
 	rc = __real_vty_read_config_filep(confp, priv);
-	child_report("parse result %d; afterwards: cs7 instances %u, listening sockets %u\n", rc, cs7_instances(),
-		     count_own_listen_sockets());
+	child_report("parse result %d; afterwards: cs7 instances %u, instance-1 transport sockets %u\n", rc, cs7_instances(),
+		     count_own_transport_sockets());
 	return rc;
 }
 
@@ -243,8 +261,8 @@ unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, 
 
 static void child_atexit(void)
 {
-	child_report("exit: parses %u; snapshot descriptor %s; cs7 instances %u; listening sockets %u\n",
-		     g_child.parses, snap_state(), cs7_instances(), count_own_listen_sockets());
+	child_report("exit: parses %u; snapshot descriptor %s; cs7 instances %u; instance-1 transport sockets %u\n",
+		     g_child.parses, snap_state(), cs7_instances(), count_own_transport_sockets());
 }
 
 /***********************************************************************
@@ -451,9 +469,7 @@ static const char *cfg_real =
 	"  transport-role client\n"
 	"cs7 instance 1\n"
 	" point-code 0.23.4\n"
-	" listen m3ua @Q tcp\n"
-	"  local-ip 127.0.0.1\n"
-	" asp asp-a1 @P 0 m3ua tcp\n"
+	" asp asp-a1 @Q 0 m3ua tcp\n"
 	"  remote-ip 127.0.0.1\n"
 	"  local-ip 127.0.0.1\n"
 	"  role asp\n"
@@ -491,7 +507,7 @@ static void expect_refused(const struct w_result *r, const char *why)
 {
 	CHECK(r->exit_code == AWORKER_EXIT_CONFIG);
 	CHECK(!reported(r, "parse started"));
-	CHECK(reported(r, "exit: parses 0; snapshot descriptor closed; cs7 instances 0; listening sockets 0"));
+	CHECK(reported(r, "exit: parses 0; snapshot descriptor closed; cs7 instances 0; instance-1 transport sockets 0"));
 	CHECK(!r->cs7_info);
 	CHECK(logged(r, why));
 	if (!logged(r, why))
@@ -514,7 +530,7 @@ static void part_w(void)
 	w_case(&c, &r);
 	CHECK(r.exit_code == AWORKER_EXIT_OK);
 	CHECK(reported(&r, "view check: 0 problem(s)\nparse started; snapshot descriptor closed then\n"));
-	CHECK(reported(&r, "parse result 0; afterwards: cs7 instances 1, listening sockets 1"));
+	CHECK(reported(&r, "parse result 0; afterwards: cs7 instances 1, instance-1 transport sockets 1"));
 	CHECK(r.cs7_info && r.cs7_count == 1 && r.cs7_id == 1);
 	CHECK(reported(&r, "exit: parses 1; snapshot descriptor closed;"));
 
@@ -551,7 +567,7 @@ static void part_w(void)
 
 	t = talloc_asprintf(ctx, "%s%s", w0, strstr(w1, "cs7 instance 1\n"));
 	memset(&c, 0, sizeof(c));
-	c.label = "worker 0's view with worker 1's cs7 instance (its listen and asp nodes) added";
+	c.label = "worker 0's view with worker 1's cs7 instance (its asp node) added";
 	c.idx = 0;
 	c.text = t;
 	w_case(&c, &r);
@@ -607,9 +623,7 @@ static void part_w(void)
 	snprintf(path, sizeof(path), "%s/legacy.cfg", g_dir);
 	t = ports("cs7 instance 1\n"
 		  " point-code 0.23.4\n"
-		  " listen m3ua @Q tcp\n"
-		  "  local-ip 127.0.0.1\n"
-		  " asp asp-a1 @P 0 m3ua tcp\n"
+		  " asp asp-a1 @Q 0 m3ua tcp\n"
 		  "  remote-ip 127.0.0.1\n"
 		  "  local-ip 127.0.0.1\n"
 		  "  role asp\n"
@@ -624,7 +638,7 @@ static void part_w(void)
 	CHECK(r.exit_code == AWORKER_EXIT_OK && r.cs7_info && r.cs7_count == 1 && r.cs7_id == 1);
 	CHECK(!reported(&r, "view check"));
 	/* (A config file is parsed by vty_read_config_file(), inside libosmovty: no "parse" record.) */
-	CHECK(reported(&r, "exit: parses 0; snapshot descriptor none; cs7 instances 1; listening sockets 1"));
+	CHECK(reported(&r, "exit: parses 0; snapshot descriptor none; cs7 instances 1; instance-1 transport sockets 1"));
 	talloc_free(t);
 	t = talloc_asprintf(ctx, "%sa-worker-pool\n workers 2\n worker 1 cs7-instance 1\n", ports(
 		"cs7 instance 1\n"
@@ -839,6 +853,7 @@ int main(int argc, char **argv)
 	do {
 		g_port2 = free_port();
 	} while (g_port2 == g_port);
+	listen_peer();
 
 	part_w();
 	part_r1();

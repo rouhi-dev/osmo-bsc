@@ -1,7 +1,7 @@
 # A-worker pool: architecture
 
 Several supervised processes run the SIGTRAN stack of the A interface, one per `cs7` instance. The variant with exactly
-one worker is maintained on the branch `a-worker-single`. The `PHASE2_*.md` files record the design and its decisions;
+one worker is maintained on the branch `a-worker-single-1.14`. The `PHASE2_*.md` files record the design and its decisions;
 this file describes what is implemented, and is right where they differ.
 
 ## Processes and links (`mode supervisor`)
@@ -30,7 +30,7 @@ In `mode legacy` (the default) osmo-bsc is the parent of the workers itself, and
 | `aworker.c` | the worker role: SCCP users, connections, detach with releases |
 | `aworker_client.c`, `aworker_users.c` | osmo-bsc's end in supervisor mode; its SCCP users over the data links |
 | `aworker_cfg_scan.c`, `aworker_cfg_view.c`, `aworker_canon.c`, `aworker_vty.c` | configuration: ownership, each process' view, comparison, VTY |
-| `aworker_ipc.c`, `aworker_ipc_link.c`, `aworker_snapshot.c` | shared with `a-worker-single` |
+| `aworker_ipc.c`, `aworker_ipc_link.c`, `aworker_snapshot.c` | shared with `a-worker-single-1.14` |
 | `gsm_08_08.c`: `bsc_find_msc()` | selection of the link for a new connection |
 
 ## Selection of a link
@@ -53,8 +53,8 @@ gone, because the seals, the parser and the check of the reported cs7 instances 
 fallback (D-4; a session needs a memfd anyway), the worker's own check of the text (D-13), and the second read of the
 configuration file (U-2, SR).
 
-## Shared with `a-worker-single`
+## Shared with `a-worker-single-1.14`
 
 Identical files: `aworker_ipc.[ch]`, `aworker_ipc_link.[ch]`, `aworker_snapshot.[ch]`, and the tests `aworker_ipc`,
 `aworker_snapshot` and `aworker_logfile`. A fix in these files belongs on both branches
-(`git diff a-worker-pool a-worker-single -- <file>` must stay empty).
+(`git diff a-worker-pool-1.14 a-worker-single-1.14 -- <file>` must stay empty).

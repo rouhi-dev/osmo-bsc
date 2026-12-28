@@ -1,4 +1,4 @@
-/* A-worker Supervisor: the session socket, BSC sessions and the operator channel (S2-5; see aworker_session.h) */
+/* A-worker Supervisor: the session socket, BSC sessions and the operator channel (see aworker_session.h) */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -45,9 +45,9 @@
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_log.h>
-#include <osmocom/bsc/aworker_pool.h>
-#include <osmocom/bsc/aworker_pool_internal.h>
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_session.h>
+#include <osmocom/bsc/aworker_sup.h>
 
 /* The pidfd system calls (Linux >= 5.1 / 5.3) have the same numbers on every architecture. Ubuntu 18.04's C library
  * (glibc 2.27) does not name them; on a kernel without them they fail (ENOSYS), and fencing identifies the BSC by its
@@ -110,17 +110,6 @@ struct conn {
 	struct osmo_timer_list timer;	/* first record / reject linger */
 };
 
-/* The session side of one worker. */
-struct sworker {
-	uint8_t att;			/* enum aworker_ipc_attach_state: NONE, ATTACHING, ATTACHED, DETACHING */
-	uint32_t session;		/* while not NONE */
-	uint32_t inc;			/* the incarnation attached */
-	uint32_t up_seq;		/* WORKER_UP's sequence number on the session link */
-	bool state_ok;			/* STATE(attach-ok) received */
-	struct osmo_timer_list retry;	/* attach (again) */
-	struct osmo_timer_list ttimer;	/* WORKER_UP written? / delayed DETACH */
-};
-
 static struct {
 	void *ctx;
 	bool started;
@@ -154,34 +143,27 @@ static struct {
 	bool echo_outstanding;
 	unsigned int misses;
 	unsigned int closing_entries;
-	struct sworker w[AWORKER_POOL_MAX_WORKERS];
+
+	/* The worker, as far as the session is concerned */
+	uint8_t att;			/* enum aworker_ipc_attach_state: NONE, ATTACHING, ATTACHED, DETACHING */
+	uint32_t att_session;		/* while not NONE */
+	uint32_t att_inc;		/* the incarnation attached */
+	uint32_t up_seq;		/* WORKER_UP's sequence number on the session link */
+	bool state_ok;			/* STATE(attach-ok) received */
+	struct osmo_timer_list retry;	/* attach (again) */
+	struct osmo_timer_list ttimer;	/* WORKER_UP written? / delayed DETACH */
 } g_s = { .lock_fd = -1, .pidfd = -1 };
 
 #define LOGS(lvl, fmt, args...) LOGPAW(lvl, "session: " fmt, ## args)
 
 static void conn_free(struct conn *c);
 static void session_close(const char *why);
-static void attach_worker(unsigned int idx);
+static void attach_worker(void);
 static void check_closed(void);
 
 /***********************************************************************
  * Helpers
  ***********************************************************************/
-
-static struct aworker *pool_worker(unsigned int idx)
-{
-	struct aworker_pool *pool = aworker_pool_get();
-
-	if (!pool || idx >= pool->num)
-		return NULL;
-	return pool->worker[idx];
-}
-
-static unsigned int pool_num(void)
-{
-	struct aworker_pool *pool = aworker_pool_get();
-	return pool ? pool->num : 0;
-}
 
 static bool session_live(void)
 {
@@ -213,232 +195,192 @@ static void op_result(struct conn *c, uint8_t op, int rc, const char *fmt, ...)
 		conn_send(c, msg, -1, NULL);
 }
 
-static void to_bsc_worker_down(unsigned int idx, uint8_t reason, uint32_t inc)
+static void to_bsc_worker_down(uint8_t reason)
 {
 	struct msgb *msg;
 
-	if (!g_s.conn || !inc)
-		return;
-	if (aworker_ipc_enc_worker_down(g_s.ctx, &msg, idx, reason, inc, g_s.id) == 0)
+	if (aworker_ipc_enc_worker_down(g_s.ctx, &msg, 0, reason, g_s.att_inc, g_s.id) == 0)
 		conn_send(g_s.conn, msg, -1, NULL);
 }
 
-static void to_bsc_worker_state(unsigned int idx)
+static void to_bsc_worker_state(void)
 {
-	struct aworker *w = pool_worker(idx);
-	struct sworker *sw = &g_s.w[idx];
+	const struct aworker *w = aworker_sup_worker();
 	struct msgb *msg;
 
-	if (!g_s.conn || !w)
-		return;
-	if (aworker_ipc_enc_worker_state(g_s.ctx, &msg, idx, w->state, sw->att,
-					 sw->att != AWORKER_IPC_ATT_NONE ? sw->inc : w->starts,
-					 sw->att != AWORKER_IPC_ATT_NONE ? sw->session : 0,
-					 w->state == AWORKER_ST_READY && w->suspect ? AWORKER_IPC_HEALTH_SUSPECT
-					 : AWORKER_IPC_HEALTH_OK, OSMO_MIN(w->echo_misses, 255),
-					 (uint32_t)w->echo_ok_at) == 0)
+	if (aworker_ipc_enc_worker_state(g_s.ctx, &msg, 0, w->state, g_s.att, g_s.att_inc, g_s.att_session,
+					 w->suspect ? AWORKER_IPC_HEALTH_SUSPECT : AWORKER_IPC_HEALTH_OK,
+					 OSMO_MIN(w->echo_misses, 255), (uint32_t)w->echo_ok_at) == 0)
 		conn_send(g_s.conn, msg, -1, NULL);
 }
 
 /***********************************************************************
- * Attaching and detaching workers
+ * Attaching and detaching the worker
  ***********************************************************************/
 
-static void send_detach(unsigned int idx)
+/* The worker is attached (or on the way there) to the session that is live. */
+static bool attached_to_live(void)
 {
-	struct aworker *w = pool_worker(idx);
-	struct sworker *sw = &g_s.w[idx];
+	return g_s.att != AWORKER_IPC_ATT_NONE && session_live() && g_s.att_session == g_s.id;
+}
+
+static void send_detach(void)
+{
+	struct aworker *w = aworker_sup_worker();
 	struct msgb *msg;
 
-	if (sw->att != AWORKER_IPC_ATT_DETACHING || !w || !w->link)
+	if (g_s.att != AWORKER_IPC_ATT_DETACHING || !w || !w->link)
 		return;
-	if (aworker_ipc_enc_detach(g_s.ctx, &msg, sw->session) == 0
-	    && aworker_ipc_link_send(w->link, msg, NULL) == 0)
-		LOGS(LOGL_INFO, "DETACH(session %u) sent to worker %u\n", sw->session, idx);
+	if (aworker_ipc_enc_detach(g_s.ctx, &msg, g_s.att_session) == 0 && aworker_ipc_link_send(w->link, msg, NULL) == 0)
+		LOGS(LOGL_INFO, "DETACH(session %u) sent to the worker\n", g_s.att_session);
+}
+
+/* ATTACHED needs the worker's STATE(attach-ok) and the WORKER_UP written: only then the Supervisor's copy of the BSC
+ * end is closed, so that a BSC death is an EOF at the worker. */
+static void check_attached(void)
+{
+	struct aworker_ipc_link_stats st;
+
+	if (g_s.att != AWORKER_IPC_ATT_ATTACHING || !g_s.state_ok || !g_s.conn)
+		return;
+	aworker_ipc_link_get_stats(g_s.conn->link, &st);
+	if (st.last_written_seq < g_s.up_seq) {
+		osmo_timer_schedule(&g_s.ttimer, 0, 10000);
+		return;
+	}
+	g_s.att = AWORKER_IPC_ATT_ATTACHED;
+	LOGS(LOGL_NOTICE, "the worker (incarnation %u) attached to session %u\n", g_s.att_inc, g_s.att_session);
+	to_bsc_worker_state();
 }
 
 static void ttimer_cb(void *data)
 {
-	unsigned int idx = (struct sworker *)data - g_s.w;
-	struct sworker *sw = data;
-
-	if (sw->att == AWORKER_IPC_ATT_DETACHING) {
-		send_detach(idx);
-		return;
-	}
-	if (sw->att == AWORKER_IPC_ATT_ATTACHING) {
-		/* see check_attached() */
-		struct aworker_ipc_link_stats st;
-		if (!g_s.conn)
-			return;
-		aworker_ipc_link_get_stats(g_s.conn->link, &st);
-		if (st.last_written_seq >= sw->up_seq) {
-			sw->att = AWORKER_IPC_ATT_ATTACHED;
-			LOGS(LOGL_NOTICE, "worker %u (incarnation %u) attached to session %u\n", idx, sw->inc, sw->session);
-			to_bsc_worker_state(idx);
-		} else {
-			osmo_timer_schedule(&sw->ttimer, 0, 10000);
-		}
-	}
-}
-
-/* ATTACHED needs the worker's STATE(attach-ok) and the WORKER_UP written: only then the Supervisor's copy of the BSC
- * end is closed, so that a BSC death is an EOF at the worker (plan 14.3, clarification A). */
-static void check_attached(unsigned int idx)
-{
-	struct sworker *sw = &g_s.w[idx];
-
-	if (sw->att != AWORKER_IPC_ATT_ATTACHING || !sw->state_ok)
-		return;
-	ttimer_cb(sw);
+	send_detach();		/* each looks at the state itself */
+	check_attached();
 }
 
 static void retry_cb(void *data)
 {
-	attach_worker((struct sworker *)data - g_s.w);
+	attach_worker();
 }
 
-static void attach_worker(unsigned int idx)
+static void attach_worker(void)
 {
-	struct aworker *w = pool_worker(idx);
-	struct sworker *sw = &g_s.w[idx];
+	struct aworker *w = aworker_sup_worker();
 	struct msgb *msg;
-	uint32_t seq = 0;
 	int sp[2], rc;
 
 	if (!g_s.conn || (g_s.state != S_ACTIVE && g_s.state != S_UNRESPONSIVE) || g_s.stopping)
 		return;
-	if (!w || w->state != AWORKER_ST_READY || !w->link || sw->att != AWORKER_IPC_ATT_NONE)
+	if (!w || w->state != AWORKER_ST_READY || g_s.att != AWORKER_IPC_ATT_NONE)
 		return;
-	osmo_timer_del(&sw->retry);
+	osmo_timer_del(&g_s.retry);
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) < 0) {
-		LOGS(LOGL_ERROR, "worker %u: socketpair() failed: %s; trying again\n", idx, strerror(errno));
-		osmo_timer_schedule(&sw->retry, 0, AWORKER_SESSION_REATTACH_MS * 1000);
+		LOGS(LOGL_ERROR, "socketpair() failed: %s; trying again\n", strerror(errno));
+		osmo_timer_schedule(&g_s.retry, 0, AWORKER_SESSION_REATTACH_MS * 1000);
 		return;
 	}
-	sw->att = AWORKER_IPC_ATT_ATTACHING;
-	sw->session = g_s.id;
-	sw->inc = w->starts;
-	sw->state_ok = false;
+	g_s.att = AWORKER_IPC_ATT_ATTACHING;
+	g_s.att_session = g_s.id;
+	g_s.att_inc = w->starts;
+	g_s.state_ok = false;
 	/* sp[0] to the worker, sp[1] to the BSC. Once handed to a link, a descriptor is the link's in every case (it
 	 * closes it on failure); before that, it is closed here. */
-	rc = aworker_ipc_enc_attach(g_s.ctx, &msg, g_s.id, sw->inc);
+	rc = aworker_ipc_enc_attach(g_s.ctx, &msg, g_s.id, g_s.att_inc);
 	if (rc < 0)
 		close(sp[0]);
 	else
 		rc = aworker_ipc_link_send_fd(w->link, msg, sp[0], NULL);
 	if (rc < 0) {
 		close(sp[1]);
-		sw->att = AWORKER_IPC_ATT_NONE;
-		LOGS(LOGL_ERROR, "worker %u: cannot send ATTACH: %s\n", idx, strerror(-rc));
+		g_s.att = AWORKER_IPC_ATT_NONE;
+		LOGS(LOGL_ERROR, "cannot send ATTACH to the worker: %s\n", strerror(-rc));
 		return;
 	}
-	rc = aworker_ipc_enc_worker_up(g_s.ctx, &msg, idx, sw->inc, g_s.id, &w->cs7);
+	rc = aworker_ipc_enc_worker_up(g_s.ctx, &msg, 0, g_s.att_inc, g_s.id, &w->cs7);
 	if (rc < 0)
 		close(sp[1]);
 	else
-		rc = conn_send(g_s.conn, msg, sp[1], &seq);
+		rc = conn_send(g_s.conn, msg, sp[1], &g_s.up_seq);
 	if (rc < 0) {
-		LOGS(LOGL_ERROR, "worker %u: cannot send WORKER_UP to the BSC: %s; detaching it\n", idx, strerror(-rc));
-		sw->att = AWORKER_IPC_ATT_DETACHING;
-		send_detach(idx);
+		LOGS(LOGL_ERROR, "cannot send WORKER_UP to the BSC: %s; detaching the worker\n", strerror(-rc));
+		/* A failed send ends the session (session_close()), which detaches the worker -- it may even be gone by
+		 * now: marking it DETACHING again would keep the session CLOSING, and every BSC refused, for good. */
+		if (g_s.att != AWORKER_IPC_ATT_ATTACHING)
+			return;
+		g_s.att = AWORKER_IPC_ATT_DETACHING;
+		send_detach();
 		return;
 	}
-	sw->up_seq = seq;
-	LOGS(LOGL_INFO, "worker %u (incarnation %u): ATTACH and WORKER_UP sent for session %u\n", idx, sw->inc,
-	     g_s.id);
+	LOGS(LOGL_INFO, "ATTACH and WORKER_UP (incarnation %u) sent for session %u\n", g_s.att_inc, g_s.id);
 }
 
-static void session_worker_ready(struct aworker *w)
+/* The worker is in no session any more. \param down  what to tell the BSC, if the session is still live. */
+static void worker_detached(uint8_t down, bool again)
 {
-	attach_worker(w->idx);
-}
+	bool live = attached_to_live();
 
-static void session_worker_lost(struct aworker *w)
-{
-	struct sworker *sw = &g_s.w[w->idx];
-	uint8_t was = sw->att;
-
-	osmo_timer_del(&sw->retry);
-	osmo_timer_del(&sw->ttimer);
-	if (was == AWORKER_IPC_ATT_NONE)
-		return;
-	sw->att = AWORKER_IPC_ATT_NONE;
-	LOGS(LOGL_NOTICE, "worker %u (incarnation %u) lost while %s session %u\n", w->idx, sw->inc,
-	     was == AWORKER_IPC_ATT_DETACHING ? "detaching from" : "attached to", sw->session);
-	if (session_live() && sw->session == g_s.id && was != AWORKER_IPC_ATT_DETACHING)
-		to_bsc_worker_down(w->idx, AWORKER_IPC_DOWN_LOST, sw->inc);
+	osmo_timer_del(&g_s.retry);
+	osmo_timer_del(&g_s.ttimer);
+	if (live && g_s.att != AWORKER_IPC_ATT_DETACHING)
+		to_bsc_worker_down(down);
+	g_s.att = AWORKER_IPC_ATT_NONE;
+	if (live && again)
+		osmo_timer_schedule(&g_s.retry, 0, AWORKER_SESSION_REATTACH_MS * 1000);
 	check_closed();
 }
 
-static void session_rx_state(struct aworker *w, const struct aworker_ipc_msg *m)
+static void session_worker_lost(void)
 {
-	struct sworker *sw = &g_s.w[w->idx];
+	if (g_s.att == AWORKER_IPC_ATT_NONE)
+		return;
+	LOGS(LOGL_NOTICE, "the worker (incarnation %u) was lost while %s session %u\n", g_s.att_inc,
+	     g_s.att == AWORKER_IPC_ATT_DETACHING ? "detaching from" : "attached to", g_s.att_session);
+	worker_detached(AWORKER_IPC_DOWN_LOST, false);
+}
+
+static void session_rx_state(const struct aworker_ipc_msg *m)
+{
+	const struct aworker_ipc_detach_report *r = &m->u.state.report;
 	uint8_t cause = m->u.state.cause;
 
-	LOGS(LOGL_INFO, "worker %u: STATE session %u %s (%s), %u user(s) unbound\n", w->idx, m->u.state.session_id,
+	LOGS(LOGL_INFO, "the worker's STATE: session %u %s (%s), %u user(s) unbound\n", m->u.state.session_id,
 	     aworker_ipc_attach_state_name(m->u.state.state), aworker_ipc_state_cause_name(cause),
 	     m->u.state.users_unbound);
-	if (m->u.state.state == AWORKER_IPC_ATT_DETACHED && cause != AWORKER_IPC_SC_ATTACH_REFUSED) {
-		const struct aworker_ipc_detach_report *r = &m->u.state.report;
-		LOGS(LOGL_NOTICE, "worker %u detach report for session %u: window %u ms; releases %u confirmed, %u"
-		     " unconfirmed, %u not issued, %u transport down; %u awaiting CC, %u incoming refused; %u new refused,"
-		     " %u connectionless dropped; %u user(s) unbound\n", w->idx, m->u.state.session_id, r->window_ms,
-		     r->confirmed, r->unconfirmed, r->not_issued, r->not_issued_transport_down, r->pending_conn_conf,
-		     r->refused_incoming, r->refused_new, r->dropped_connectionless, r->users_unbound);
-	}
-	if (sw->att == AWORKER_IPC_ATT_NONE || m->u.state.session_id != sw->session) {
-		LOGS(LOGL_INFO, "worker %u: STATE for session %u is stale; ignored\n", w->idx, m->u.state.session_id);
+	if (g_s.att == AWORKER_IPC_ATT_NONE || m->u.state.session_id != g_s.att_session) {
+		/* E.g. the answer to a DETACH that crossed the STATE of a worker which had detached by itself. */
+		LOGS(LOGL_INFO, "STATE for session %u is stale; ignored\n", m->u.state.session_id);
 		return;
 	}
-	switch (cause) {
-	case AWORKER_IPC_SC_ATTACH_OK:
-		if (sw->att == AWORKER_IPC_ATT_ATTACHING) {
-			sw->state_ok = true;
-			check_attached(w->idx);
-		}
-		return;
-	case AWORKER_IPC_SC_ATTACH_REFUSED:
-		LOGS(LOGL_ERROR, "worker %u refused ATTACH to session %u\n", w->idx, sw->session);
-		sw->att = AWORKER_IPC_ATT_NONE;
-		osmo_timer_del(&sw->ttimer);
-		if (session_live() && sw->session == g_s.id) {
-			to_bsc_worker_down(w->idx, AWORKER_IPC_DOWN_ATTACH_FAILED, sw->inc);
-			osmo_timer_schedule(&sw->retry, 0, AWORKER_SESSION_REATTACH_MS * 1000);
-		}
-		check_closed();
-		return;
-	default:
-		if (m->u.state.state != AWORKER_IPC_ATT_DETACHED)
-			return;
-		if (cause != AWORKER_IPC_SC_DETACH_REQ)
-			LOGS(LOGL_NOTICE, "worker %u detached itself from session %u: %s\n", w->idx, sw->session,
-			     aworker_ipc_state_cause_name(cause));
-		else
-			LOGS(LOGL_INFO, "worker %u detached from session %u\n", w->idx, sw->session);
-		sw->att = AWORKER_IPC_ATT_NONE;
-		osmo_timer_del(&sw->ttimer);
-		if (session_live() && sw->session == g_s.id) {
-			to_bsc_worker_down(w->idx, AWORKER_IPC_DOWN_DETACHED, sw->inc);
-			osmo_timer_schedule(&sw->retry, 0, AWORKER_SESSION_REATTACH_MS * 1000);
-		}
-		check_closed();
+	if (cause == AWORKER_IPC_SC_ATTACH_OK) {
+		g_s.state_ok = true;
+		check_attached();
 		return;
 	}
+	if (cause == AWORKER_IPC_SC_ATTACH_REFUSED) {
+		LOGS(LOGL_ERROR, "the worker refused ATTACH to session %u\n", g_s.att_session);
+		worker_detached(AWORKER_IPC_DOWN_ATTACH_FAILED, true);
+		return;
+	}
+	if (m->u.state.state != AWORKER_IPC_ATT_DETACHED)
+		return;
+	LOGS(LOGL_NOTICE, "the worker detached from session %u (%s): window %u ms; releases %u confirmed, %u unconfirmed, %u"
+	     " not issued, %u transport down; %u awaiting CC, %u incoming refused; %u new refused, %u connectionless"
+	     " dropped; %u user(s) unbound\n", g_s.att_session, aworker_ipc_state_cause_name(cause), r->window_ms, r->confirmed,
+	     r->unconfirmed, r->not_issued, r->not_issued_transport_down, r->pending_conn_conf, r->refused_incoming,
+	     r->refused_new, r->dropped_connectionless, r->users_unbound);
+	worker_detached(AWORKER_IPC_DOWN_DETACHED, true);
 }
 
-/* Worker ECHO (S3-1): a worker attached to the session became SUSPECT or answers again; the BSC learns it in
- * WORKER_STATE (SUP 9.2: "First miss: that worker is suspect: WORKER_STATE to the BSC"). */
-static void session_worker_health(struct aworker *w)
+/* The BSC learns in WORKER_STATE that its worker became SUSPECT or answers again. */
+static void session_worker_health(void)
 {
-	struct sworker *sw = &g_s.w[w->idx];
-
-	if (session_live() && sw->att == AWORKER_IPC_ATT_ATTACHED && sw->session == g_s.id)
-		to_bsc_worker_state(w->idx);
+	if (g_s.att == AWORKER_IPC_ATT_ATTACHED && attached_to_live())
+		to_bsc_worker_state();
 }
 
-static const struct aworker_pool_session_hooks session_hooks = {
-	.worker_ready = session_worker_ready,
+static const struct aworker_sup_hooks session_hooks = {
+	.worker_ready = attach_worker,
 	.worker_lost = session_worker_lost,
 	.rx_state = session_rx_state,
 	.worker_health = session_worker_health,
@@ -489,23 +431,16 @@ static void pidfd_release(void)
 
 static void check_closed(void)
 {
-	unsigned int i;
-
-	if (g_s.state != S_CLOSING)
+	if (g_s.state != S_CLOSING || g_s.att != AWORKER_IPC_ATT_NONE)
 		return;
-	for (i = 0; i < AWORKER_POOL_MAX_WORKERS; i++) {
-		if (g_s.w[i].att != AWORKER_IPC_ATT_NONE)
-			return;
-	}
 	g_s.state = S_CLOSED;
-	LOGS(LOGL_NOTICE, "session %u: CLOSED (every worker detached or gone)\n", g_s.id);
+	LOGS(LOGL_NOTICE, "session %u: CLOSED (the worker detached or gone)\n", g_s.id);
 }
 
-/* CLOSING: the entry action, exactly once per session (SUP 9.1). */
+/* CLOSING: the entry action, exactly once per session. */
 static void session_close(const char *why)
 {
 	struct conn *c;
-	unsigned int i;
 
 	if (!session_live())
 		return;
@@ -519,19 +454,15 @@ static void session_close(const char *why)
 	g_s.conn = NULL;
 	if (c)
 		conn_free(c);
-	for (i = 0; i < AWORKER_POOL_MAX_WORKERS; i++) {
-		struct sworker *sw = &g_s.w[i];
-		osmo_timer_del(&sw->retry);
-		if ((sw->att != AWORKER_IPC_ATT_ATTACHING && sw->att != AWORKER_IPC_ATT_ATTACHED)
-		    || sw->session != g_s.id)
-			continue;
-		sw->att = AWORKER_IPC_ATT_DETACHING;
-		osmo_timer_del(&sw->ttimer);
+	osmo_timer_del(&g_s.retry);
+	osmo_timer_del(&g_s.ttimer);
+	if (g_s.att == AWORKER_IPC_ATT_ATTACHING || g_s.att == AWORKER_IPC_ATT_ATTACHED) {
+		g_s.att = AWORKER_IPC_ATT_DETACHING;
 		if (g_s.th.detach_delay_ms)
-			osmo_timer_schedule(&sw->ttimer, g_s.th.detach_delay_ms / 1000,
+			osmo_timer_schedule(&g_s.ttimer, g_s.th.detach_delay_ms / 1000,
 					    (g_s.th.detach_delay_ms % 1000) * 1000);
 		else
-			send_detach(i);
+			send_detach();
 	}
 	if (g_s.fence_op) {
 		op_result(g_s.fence_op, AWORKER_IPC_OP_FENCE_SESSION, 0, "session %u fenced: %s", g_s.id, why);
@@ -550,18 +481,23 @@ static void echo_timer_cb(void *data)
 		g_s.misses++;
 		if (g_s.state == S_ACTIVE) {
 			g_s.state = S_UNRESPONSIVE;
-			LOGS(LOGL_NOTICE, "session %u: UNRESPONSIVE (ECHO %u unanswered); the workers and their data"
-			     " links are left as they are\n", g_s.id, g_s.echo_token);
+			LOGS(LOGL_NOTICE, "session %u: UNRESPONSIVE (ECHO %u unanswered); the worker and its data"
+			     " link are left as they are\n", g_s.id, g_s.echo_token);
 		}
-		if (g_s.misses == aworker_pool_cfg()->session_echo_misses)
+		if (g_s.misses == aworker_cfg()->session_echo_misses)
 			LOGS(LOGL_ERROR, "session %u: %u session ECHOs unanswered in a row (session-echo-misses): no"
-			     " action on the session or the workers (D-S12); it ends by an answer, the BSC's end, or"
+			     " action on the session or the worker; it ends by an answer, the BSC's end, or"
 			     " fencing\n", g_s.id, g_s.misses);
-	}
-	if (aworker_ipc_enc_echo(g_s.ctx, &msg, false, ++g_s.echo_token) == 0
-	    && conn_send(g_s.conn, msg, -1, NULL) == 0)
+	} else if (aworker_ipc_enc_echo(g_s.ctx, &msg, false, ++g_s.echo_token) == 0
+		   && conn_send(g_s.conn, msg, -1, NULL) == 0) {
+		/* Only one at a time: a stopped BSC reads nothing, and an ECHO queued every interval would fill the
+		 * link's transmit queue in the end. That closes it -- and with it the session of a BSC that is still
+		 * there, which nothing but its end or fencing may do. */
 		g_s.echo_outstanding = true;
-	osmo_timer_schedule(&g_s.echo_timer, aworker_pool_cfg()->session_echo_interval, 0);
+	}
+	if (g_s.state != S_ACTIVE && g_s.state != S_UNRESPONSIVE)
+		return;		/* the send failed: CLOSING */
+	osmo_timer_schedule(&g_s.echo_timer, aworker_cfg()->session_echo_interval, 0);
 }
 
 static void echo_rsp(uint32_t token)
@@ -739,24 +675,10 @@ out:
 	return buf;
 }
 
-static bool any_worker_attached(unsigned int *idx)
-{
-	unsigned int i;
-
-	for (i = 0; i < AWORKER_POOL_MAX_WORKERS; i++) {
-		if (g_s.w[i].att != AWORKER_IPC_ATT_NONE) {
-			*idx = i;
-			return true;
-		}
-	}
-	return false;
-}
-
 static void handle_open(struct conn *c, const struct aworker_ipc_msg *m, int fd)
 {
 	char why[AWORKER_IPC_MAX_TEXT];
 	struct msgb *msg;
-	unsigned int i;
 	char *doc;
 	char b;
 
@@ -764,7 +686,7 @@ static void handle_open(struct conn *c, const struct aworker_ipc_msg *m, int fd)
 	c->kind = CK_REJECTED;
 	if (g_s.stopping) {
 		close(fd);
-		reject(c, AWORKER_IPC_REJ_NO_SESSIONS, "the pool is shutting down");
+		reject(c, AWORKER_IPC_REJ_NO_SESSIONS, "the Supervisor is shutting down");
 		return;
 	}
 	if (m->u.session_open.version != AWORKER_IPC_SESSION_VERSION) {
@@ -781,9 +703,9 @@ static void handle_open(struct conn *c, const struct aworker_ipc_msg *m, int fd)
 		reject(c, AWORKER_IPC_REJ_BUSY, why);
 		return;
 	}
-	if (any_worker_attached(&i)) {
+	if (g_s.att != AWORKER_IPC_ATT_NONE) {
 		close(fd);
-		snprintf(why, sizeof(why), "worker %u has not detached from session %u yet", i, g_s.w[i].session);
+		snprintf(why, sizeof(why), "the worker has not detached from session %u yet", g_s.att_session);
 		reject(c, AWORKER_IPC_REJ_BUSY, why);
 		return;
 	}
@@ -822,11 +744,11 @@ static void handle_open(struct conn *c, const struct aworker_ipc_msg *m, int fd)
 	LOGS(LOGL_NOTICE, "session %u: ACTIVE (BSC pid %ld, uid %u; fencing %s)\n", g_s.id, (long)c->pid,
 	     (unsigned int)c->uid, g_s.pidfd >= 0 ? "available (pidfd)" : g_s.starttime ? "available (pid + start time)"
 	     : "UNAVAILABLE (neither a pidfd nor a start time)");
-	if (aworker_ipc_enc_session_accept(g_s.ctx, &msg, g_s.id, aworker_pool_get()->boot_nonce, pool_num()) == 0)
+	if (aworker_ipc_enc_session_accept(g_s.ctx, &msg, g_s.id, aworker_sup_worker() ? aworker_sup_worker()->boot_nonce : 0,
+					   1) == 0)
 		conn_send(c, msg, -1, NULL);
-	osmo_timer_schedule(&g_s.echo_timer, aworker_pool_cfg()->session_echo_interval, 0);
-	for (i = 0; i < pool_num(); i++)
-		attach_worker(i);
+	osmo_timer_schedule(&g_s.echo_timer, aworker_cfg()->session_echo_interval, 0);
+	attach_worker();
 }
 
 /***********************************************************************
@@ -835,12 +757,11 @@ static void handle_open(struct conn *c, const struct aworker_ipc_msg *m, int fd)
 
 static void status(struct conn *op)
 {
+	const struct aworker *w = aworker_sup_worker();
 	char text[AWORKER_IPC_MAX_TEXT + 1];
 	size_t n = 0;
-	unsigned int i;
 
 #define ADD(fmt, args...) do { if (n < sizeof(text)) n += snprintf(text + n, sizeof(text) - n, fmt, ## args); } while (0)
-	ADD("pool: %u worker(s)\n", pool_num());
 	ADD("session: %s", get_value_string(sess_state_names, g_s.state));
 	if (g_s.state != S_NONE)
 		ADD(", id %u, BSC pid %ld uid %u", g_s.id, (long)g_s.pid, (unsigned int)g_s.uid);
@@ -850,22 +771,20 @@ static void status(struct conn *op)
 	if (g_s.state == S_FENCING && g_s.fence_failed)
 		ADD(", FENCE_FAILED: %s", g_s.fence_why);
 	ADD("\nCLOSING entered: %u\n", g_s.closing_entries);
-	for (i = 0; i < pool_num(); i++) {
-		struct aworker_pool_worker_info info;
-		struct sworker *sw = &g_s.w[i];
-		if (aworker_pool_worker_info(i, &info) < 0)
-			continue;
-		ADD("worker %u: %s, pid %ld, incarnation %u, %s", i, aworker_state_name(info.state), (long)info.pid,
-		    info.starts, aworker_ipc_attach_state_name(sw->att));
-		if (sw->att != AWORKER_IPC_ATT_NONE)
-			ADD(" session %u", sw->session);
-		if (info.state == AWORKER_ST_READY) {
-			ADD(", liveness %s, %u ECHO(s) unanswered", info.suspect ? "SUSPECT" : "ok", info.echo_misses);
-			if (info.echo_ok_at)
-				ADD(", last ECHO answer %ld s ago", (long)(time(NULL) - info.echo_ok_at));
+	if (w) {
+		ADD("worker: %s, pid %ld, incarnation %u, %s", aworker_state_name(w->state), (long)w->pid, w->starts,
+		    aworker_ipc_attach_state_name(g_s.att));
+		if (g_s.att != AWORKER_IPC_ATT_NONE)
+			ADD(" session %u", g_s.att_session);
+		if (w->state == AWORKER_ST_READY) {
+			ADD(", liveness %s, %u ECHO(s) unanswered", w->suspect ? "SUSPECT" : "ok", w->echo_misses);
+			if (w->echo_ok_at)
+				ADD(", last ECHO answer %ld s ago", (long)(time(NULL) - w->echo_ok_at));
 			else
 				ADD(", no ECHO answered yet");
 		}
+		if (w->state == AWORKER_ST_FAILED)
+			ADD(" (%s: %s)", aworker_fail_reason_name(w->fail_reason), w->fail_detail);
 		ADD("\n");
 	}
 #undef ADD
@@ -878,24 +797,24 @@ static void handle_op(struct conn *c, const struct aworker_ipc_msg *m)
 
 	osmo_timer_del(&c->timer);
 	c->kind = CK_OPERATOR;
-	LOGS(LOGL_NOTICE, "operator pid %ld: %s %u\n", (long)c->pid, aworker_ipc_op_name(m->u.op_request.op),
-	     m->u.op_request.arg);
+	LOGS(LOGL_NOTICE, "operator pid %ld: %s\n", (long)c->pid, aworker_ipc_op_name(m->u.op_request.op));
 	switch (m->u.op_request.op) {
 	case AWORKER_IPC_OP_STATUS:
 		status(c);
 		return;
 	case AWORKER_IPC_OP_RESET_WORKER:
-		rc = aworker_pool_reset_worker(m->u.op_request.arg);
+		/* The argument is a worker index: there is only worker 0. */
+		rc = m->u.op_request.arg ? -EINVAL : aworker_sup_reset();
 		op_result(c, AWORKER_IPC_OP_RESET_WORKER, rc, "%s", rc == 0 ? "worker reset; starting it again"
 			  : rc == -EBUSY ? "the worker is not FAILED; nothing to reset"
-			  : rc == -EINVAL ? "there is no such worker" : "the pool is not running");
+			  : rc == -EINVAL ? "there is no such worker" : "the worker is not running");
 		return;
 	case AWORKER_IPC_OP_FENCE_SESSION:
 		fence(c);
 		return;
 	case AWORKER_IPC_OP_POOL_SHUTDOWN:
-		op_result(c, AWORKER_IPC_OP_POOL_SHUTDOWN, 0, "shutting the pool down");
-		LOGS(LOGL_NOTICE, "pool shutdown requested by operator pid %ld\n", (long)c->pid);
+		op_result(c, AWORKER_IPC_OP_POOL_SHUTDOWN, 0, "shutting down");
+		LOGS(LOGL_NOTICE, "shutdown requested by operator pid %ld\n", (long)c->pid);
 		osmo_select_shutdown_request();
 		return;
 	}
@@ -1017,7 +936,7 @@ static int listen_cb(struct osmo_fd *ofd, unsigned int what)
 		return 0;
 	}
 	if (cr.uid != own && cr.uid != 0) {
-		LOGS(LOGL_ERROR, "connection of pid %ld refused: uid %u; only uid %u or root may connect (N5)\n",
+		LOGS(LOGL_ERROR, "connection of pid %ld refused: uid %u; only uid %u or root may connect\n",
 		     (long)cr.pid, (unsigned int)cr.uid, (unsigned int)own);
 		close(fd);
 		return 0;
@@ -1051,7 +970,7 @@ static int listen_cb(struct osmo_fd *ofd, unsigned int what)
 }
 
 /***********************************************************************
- * The socket (N5)
+ * The socket
  ***********************************************************************/
 
 static int refuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1076,7 +995,6 @@ int aworker_session_start(void *ctx, const char *path, const char *doc, size_t d
 	struct stat st;
 	mode_t old;
 	int fd, rc;
-	unsigned int i;
 
 	OSMO_ASSERT(!g_s.started);
 	g_s.ctx = talloc_named_const(ctx, 0, "aworker-session");
@@ -1086,10 +1004,8 @@ int aworker_session_start(void *ctx, const char *path, const char *doc, size_t d
 	g_s.pidfd = -1;
 	g_s.pidofd.fd = -1;
 	g_s.lfd.fd = -1;
-	for (i = 0; i < AWORKER_POOL_MAX_WORKERS; i++) {
-		osmo_timer_setup(&g_s.w[i].retry, retry_cb, &g_s.w[i]);
-		osmo_timer_setup(&g_s.w[i].ttimer, ttimer_cb, &g_s.w[i]);
-	}
+	osmo_timer_setup(&g_s.retry, retry_cb, NULL);
+	osmo_timer_setup(&g_s.ttimer, ttimer_cb, NULL);
 	osmo_timer_setup(&g_s.echo_timer, echo_timer_cb, NULL);
 	osmo_timer_setup(&g_s.fence_timer, fence_timer_cb, NULL);
 	osmo_timer_setup(&g_s.exit_timer, exit_timer_cb, NULL);
@@ -1177,7 +1093,7 @@ int aworker_session_start(void *ctx, const char *path, const char *doc, size_t d
 	}
 	g_s.started = true;
 	g_s.state = S_NONE;
-	aworker_pool_set_session_hooks(&session_hooks);
+	aworker_sup_set_hooks(&session_hooks);
 	LOGS(LOGL_NOTICE, "listening on %s (mode 0600; peers: uid %u or root)\n", path,
 	     (unsigned int)(g_s.th.peer_uid >= 0 ? (uid_t)g_s.th.peer_uid : geteuid()));
 	return 0;
@@ -1200,10 +1116,9 @@ void aworker_session_stop(void)
 {
 	struct conn *c, *c2;
 	struct timespec t0, t;
-	unsigned int i;
 
 	if (!g_s.ctx)
-		return;	/* no supervisor-socket: nothing was set up */
+		return;
 	g_s.stopping = true;
 	if (g_s.conn && session_live()) {
 		struct msgb *msg;
@@ -1220,17 +1135,15 @@ void aworker_session_stop(void)
 		usleep(1000);
 	}
 	if (session_live())
-		session_close("the pool is shutting down");
+		session_close("the Supervisor is shutting down");
 	llist_for_each_entry_safe(c, c2, &g_s.conns, entry)
 		conn_free(c);
-	for (i = 0; i < AWORKER_POOL_MAX_WORKERS; i++) {
-		osmo_timer_del(&g_s.w[i].retry);
-		osmo_timer_del(&g_s.w[i].ttimer);
-	}
+	osmo_timer_del(&g_s.retry);
+	osmo_timer_del(&g_s.ttimer);
 	osmo_timer_del(&g_s.echo_timer);
 	osmo_timer_del(&g_s.fence_timer);
 	pidfd_release();
-	aworker_pool_set_session_hooks(NULL);
+	aworker_sup_set_hooks(NULL);
 	if (g_s.lfd.fd >= 0) {
 		osmo_fd_unregister(&g_s.lfd);
 		close(g_s.lfd.fd);

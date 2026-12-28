@@ -19,18 +19,18 @@ AM_LDFLAGS = \
 	$(NULL)
 
 EXTRA_DIST = \
-	aworker_pool_test.ok \
+	aworker_users_test.ok \
 	$(NULL)
 
 check_PROGRAMS = \
-	aworker_pool_test \
+	aworker_users_test \
 	$(NULL)
 
-aworker_pool_test_SOURCES = \
-	aworker_pool_test.c \
+aworker_users_test_SOURCES = \
+	aworker_users_test.c \
 	$(NULL)
 
-aworker_pool_test_LDADD = \
+aworker_users_test_LDADD = \
 	$(top_builddir)/src/osmo-bsc/libbsc.la \
 	$(LIBOSMOCORE_LIBS) \
 	$(LIBOSMOGSM_LIBS) \
@@ -40,4 +40,4 @@ aworker_pool_test_LDADD = \
 
 .PHONY: update_exp
 update_exp:
-	$(builddir)/aworker_pool_test > $(srcdir)/aworker_pool_test.ok
+	$(builddir)/aworker_users_test > $(srcdir)/aworker_users_test.ok

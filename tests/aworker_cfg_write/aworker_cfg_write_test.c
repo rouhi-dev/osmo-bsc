@@ -51,8 +51,8 @@
 #include <osmocom/vty/logging.h>
 #include <osmocom/vty/vty.h>
 
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_log.h>
-#include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/ctrl.h>
 
 struct gsm_network;
@@ -79,7 +79,7 @@ static const struct log_info test_log_info = {
 static struct vty_app_info vty_info = {
 	.name = "aworker_cfg_write_test",
 	.go_parent_cb = osmo_ss7_vty_go_parent,
-	.config_is_consistent = aworker_pool_vty_config_is_consistent,
+	.config_is_consistent = aworker_vty_config_is_consistent,
 };
 
 static const char *path_of(const char *name)
@@ -192,9 +192,9 @@ static void in_child(const char *what, void (*fn)(void))
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-/* An inline-form osmo-bsc.cfg: the asp / as of cs7 instance 0 belong to worker 0. */
-static const char *cfg_inline =
-	"! osmo-bsc.cfg with the inline A-worker form\n"
+/* An osmo-bsc.cfg with an A-worker, which owns the asp / as of cs7 instance 0. */
+static const char *cfg_worker =
+	"! osmo-bsc.cfg with an A-worker\n"
 	"log stderr\n"
 	" logging level set-all notice\n"
 	"cs7 instance 0\n"
@@ -208,12 +208,12 @@ static const char *cfg_inline =
 	" as as-a0 m3ua\n"
 	"  asp asp-a0\n"
 	"  routing-key 3 0.23.3\n"
-	"a-worker-pool\n"
-	" workers 1\n"
-	" worker 0 cs7-instance 0\n";
+	"a-worker\n"
+	" cs7-instance 0\n"
+	" supervisor-socket /run/x.sock\n";
 
-/* case_inline(): the main configuration file it reads. */
-static const char *g_inline_orig;
+/* case_worker(): the main configuration file it reads. */
+static const char *g_worker_orig;
 
 static void expect_vty_refused(const char *cmdstr, const char *label)
 {
@@ -227,25 +227,25 @@ static void expect_vty_refused(const char *cmdstr, const char *label)
 	CHECK(rc == CMD_WARNING);
 	CHECK(says_why);
 	/* The config file recorded at startup (D-8) stays the one read: a refused 'write file PATH' does not move it. */
-	CHECK(host_config_file() && !strcmp(host_config_file(), g_inline_orig));
+	CHECK(host_config_file() && !strcmp(host_config_file(), g_worker_orig));
 }
 
-static void case_inline(void)
+static void case_worker(void)
 {
 	char before[4096], after[4096], out[4096], reply[1024];
 	char orig[512];
 	struct ctrl_handle *ch;
 	char cmdstr[600];
 
-	osmo_strlcpy(orig, put("osmo-bsc.cfg", cfg_inline), sizeof(orig));	/* put() returns a reused buffer */
-	g_inline_orig = orig;
+	osmo_strlcpy(orig, put("osmo-bsc.cfg", cfg_worker), sizeof(orig));	/* put() returns a reused buffer */
+	g_worker_orig = orig;
 
 	slurp(orig, before, sizeof(before));
-	CHECK(aworker_pool_read_config(orig) == 0);
+	CHECK(aworker_cfg_read_bsc(orig) == 0);
 	printf("  parsed as the BSC view; VTY config file: %s; refusal: %s\n", host_config_file() ? (!strcmp(
-	       host_config_file(), orig) ? "the file read" : "OTHER") : "none", aworker_pool_config_write_refusal() ? "yes" : "no");
+	       host_config_file(), orig) ? "the file read" : "OTHER") : "none", aworker_cfg_write_refusal() ? "yes" : "no");
 	CHECK(host_config_file() && !strcmp(host_config_file(), orig));
-	CHECK(aworker_pool_config_write_refusal() != NULL);
+	CHECK(aworker_cfg_write_refusal() != NULL);
 
 	/* Every VTY form; PATH both elsewhere and the original file itself. */
 	snprintf(cmdstr, sizeof(cmdstr), "write file %s", path_of("elsewhere.cfg"));
@@ -260,9 +260,9 @@ static void case_inline(void)
 	/* Showing the running configuration is not writing it. */
 	CHECK(vty_cmd("write terminal", out, sizeof(out)) == CMD_SUCCESS);
 	printf("  VTY 'write terminal': shown (worker declaration %s, worker asp %s)\n",
-	       strstr(out, " worker 0 cs7-instance 0\n") ? "included" : "MISSING",
+	       strstr(out, " cs7-instance 0\n") ? "included" : "MISSING",
 	       strstr(out, "asp-a0") ? "PRESENT" : "absent: not in the BSC view");
-	CHECK(strstr(out, " worker 0 cs7-instance 0\n") != NULL);
+	CHECK(strstr(out, " cs7-instance 0\n") != NULL);
 	CHECK(strstr(out, "asp-a0") == NULL);
 
 	/* CTRL: 'overwrite' (the recorded config file: this must not reach the writer) and a PATH. */
@@ -294,8 +294,8 @@ static void case_inline(void)
 	CHECK(!exists("ctrl-elsewhere.cfg"));
 }
 
-/* An inline file whose BSC view fails to parse: the refusal holds from the moment the view is chosen. */
-static void case_inline_parse_error(void)
+/* A file with an A-worker whose BSC view fails to parse: the refusal holds from the moment the view is chosen. */
+static void case_worker_parse_error(void)
 {
 	const char *orig = put("broken.cfg",
 			       "no-such-command\n"
@@ -303,28 +303,27 @@ static void case_inline_parse_error(void)
 			       " point-code 0.23.3\n"
 			       " asp asp-a0 2905 0 m3ua\n"
 			       "  remote-ip 127.0.0.1\n"
-			       "a-worker-pool\n"
-			       " workers 1\n"
-			       " worker 0 cs7-instance 0\n");
+			       "a-worker\n"
+			       " cs7-instance 0\n");
 
-	CHECK(aworker_pool_read_config(orig) != 0);
-	printf("  parse refused; refusal: %s\n", aworker_pool_config_write_refusal() ? "yes" : "no");
-	CHECK(aworker_pool_config_write_refusal() != NULL);
+	CHECK(aworker_cfg_read_bsc(orig) != 0);
+	printf("  parse refused; refusal: %s\n", aworker_cfg_write_refusal() ? "yes" : "no");
+	CHECK(aworker_cfg_write_refusal() != NULL);
 }
 
-/* Without the inline form, writing works exactly as before. */
+/* Without an A-worker, writing works exactly as before. */
 static void expect_written(const char *orig, const char *what)
 {
 	char out[4096], reply[1024], cmdstr[600];
 	struct ctrl_handle *ch;
 	int rc;
 
-	CHECK(aworker_pool_read_config(orig) == 0);
+	CHECK(aworker_cfg_read_bsc(orig) == 0);
 	printf("  %s: VTY config file: %s; refusal: %s\n", what,
 	       host_config_file() && !strcmp(host_config_file(), orig) ? "the file read" : "OTHER",
-	       aworker_pool_config_write_refusal() ? "yes" : "no");
+	       aworker_cfg_write_refusal() ? "yes" : "no");
 	CHECK(host_config_file() && !strcmp(host_config_file(), orig));
-	CHECK(aworker_pool_config_write_refusal() == NULL);
+	CHECK(aworker_cfg_write_refusal() == NULL);
 
 	rc = vty_cmd("write", out, sizeof(out));
 	printf("  VTY 'write': %s\n", rc == CMD_SUCCESS && strstr(out, "Configuration saved to ") ? "saved" : out);
@@ -346,161 +345,81 @@ static void expect_written(const char *orig, const char *what)
 	printf("  CTRL 'SET write-config-file overwrite': %s\n", reply);
 }
 
-static void case_no_pool(void)
+static void clean(void)
 {
 	unlink(path_of("main.cfg.sav"));
 	unlink(path_of("elsewhere.cfg"));
 	unlink(path_of("ctrl-elsewhere.cfg"));
+}
+
+static void case_no_worker(void)
+{
+	clean();
 	expect_written(put("main.cfg",
 			   "log stderr\n"
 			   " logging level set-all notice\n"
 			   "cs7 instance 0\n"
-			   " point-code 0.23.3\n"), "no pool");
+			   " point-code 0.23.3\n"), "no A-worker");
 }
 
-static void pool_section(const char *name, const char *what);
-
-static void case_file_form(void)
+/* What 'write file' writes of an 'a-worker' section that configures no worker (yet): every key set, none at its default. */
+static void section(const char *what, const char *keys)
 {
-	unlink(path_of("main.cfg.sav"));
-	unlink(path_of("elsewhere.cfg"));
-	unlink(path_of("ctrl-elsewhere.cfg"));
-	expect_written(put("main.cfg",
-			   "log stderr\n"
-			   " logging level set-all notice\n"
-			   "cs7 instance 0\n"
-			   " point-code 0.23.3\n"
-			   "a-worker-pool\n"
-			   " workers 1\n"
-			   " worker 0 config-file /nonexistent/worker0.cfg\n"), "file form");
-	pool_section("elsewhere.cfg", "the keys of S2-5 at their defaults");
-}
+	char text[1024], buf[4096], *p;
 
-/* What 'write file' wrote of the 'a-worker-pool' section: S2-5's keys only when they are set (so files and
- * 'show running-config' of existing configurations are unchanged). */
-static void pool_section(const char *name, const char *what)
-{
-	char buf[4096], *p;
-	size_t n;
-	FILE *f = fopen(path_of(name), "r");
-
-	OSMO_ASSERT(f);
-	n = fread(buf, 1, sizeof(buf) - 1, f);
-	fclose(f);
-	buf[n] = '\0';
-	p = strstr(buf, "a-worker-pool\n");
-	CHECK(p != NULL);
-	if (!p)
+	clean();
+	snprintf(text, sizeof(text), "log stderr\n logging level set-all notice\na-worker\n%s", keys);
+	expect_written(put("main.cfg", text), what);
+	p = strstr(slurp(path_of("elsewhere.cfg"), buf, sizeof(buf)), "a-worker\n");
+	if (!p) {
+		printf("  written: no 'a-worker' section\n");
 		return;
+	}
 	*(strstr(p, "\n!") ? strstr(p, "\n!") + 1 : p + strlen(p)) = '\0';
-	printf("  written, %s:\n%s", what, p);
+	printf("  written:\n%s", p);
 }
 
-static void case_session_keys(void)
+static void case_keys(void)
 {
-	unlink(path_of("main.cfg.sav"));
-	unlink(path_of("elsewhere.cfg"));
-	unlink(path_of("ctrl-elsewhere.cfg"));
-	expect_written(put("main.cfg",
-			   "log stderr\n"
-			   " logging level set-all notice\n"
-			   "a-worker-pool\n"
-			   " workers 1\n"
-			   " worker 0 config-file /nonexistent/worker0.cfg\n"
-			   " supervisor-socket /run/osmocom/bsc-aworker.sock\n"
-			   " session-echo-interval 7\n"
-			   " session-echo-misses 9\n"), "file form with the S2-5 keys set");
-	pool_section("elsewhere.cfg", "the keys of S2-5 set");
+	section("every key set",
+		" supervisor-socket /run/osmocom/bsc-aworker.sock\n"
+		" startup-timeout 61\n restart-delay 6\n restart-delay-max 62\n stable-time 63\n max-restarts 4 window 64\n"
+		" echo-interval 7\n echo-misses 8\n session-echo-interval 9\n session-echo-misses 10\n"
+		" detach-release-timeout-ms 0\n");
 }
 
-/* No worker at all, only the session socket: still a setting of the section, so it is written. */
-static void case_socket_only(void)
+static void case_defaults(void)
 {
-	unlink(path_of("main.cfg.sav"));
-	unlink(path_of("elsewhere.cfg"));
-	unlink(path_of("ctrl-elsewhere.cfg"));
-	expect_written(put("main.cfg",
-			   "log stderr\n"
-			   " logging level set-all notice\n"
-			   "a-worker-pool\n"
-			   " supervisor-socket /run/osmocom/bsc-aworker.sock\n"), "no workers, only supervisor-socket");
-	pool_section("elsewhere.cfg", "only supervisor-socket set");
+	section("every key at its default, or removed again",
+		" cs7-instance 3\n no cs7-instance\n supervisor-socket /run/x.sock\n no supervisor-socket\n"
+		" startup-timeout 60\n restart-delay 5\n restart-delay-max 60\n stable-time 60\n max-restarts 5 window 300\n"
+		" echo-interval 2\n echo-misses 3\n session-echo-interval 2\n session-echo-misses 3\n"
+		" detach-release-timeout-ms 5\n no detach-release-timeout-ms\n");
 }
 
-/* S2-6: the release window is written when set, and gone again after 'no detach-release-timeout-ms'. */
-static void case_release_window(void)
-{
-	unlink(path_of("main.cfg.sav"));
-	unlink(path_of("elsewhere.cfg"));
-	unlink(path_of("ctrl-elsewhere.cfg"));
-	expect_written(put("main.cfg",
-			   "log stderr\n"
-			   " logging level set-all notice\n"
-			   "a-worker-pool\n"
-			   " detach-release-timeout-ms 250\n"
-			   " session-echo-misses 4\n"
-			   " detach-release-timeout-ms 5\n"
-			   " no detach-release-timeout-ms\n"), "the release window set, then removed");
-	pool_section("elsewhere.cfg", "detach-release-timeout-ms removed again");
-}
-
-/* S2-7: osmo-bsc's rules for 'mode supervisor' (aworker_pool_client_check()). */
-static void client_check_case(const char *what, const char *pool, int expect)
+/* osmo-bsc's own rules after the parse (aworker_cfg_check_bsc()). */
+static void check_case(const char *what, const char *worker, bool expect_ok)
 {
 	char text[1024];
-	int rc;
+	int rc, check;
 
 	snprintf(text, sizeof(text), "log stderr\n logging level set-all notice\ncs7 instance 0\n point-code 0.23.3\n"
-		 "a-worker-pool\n%s", pool);
-	rc = aworker_pool_read_config(put("client.cfg", text));
-	printf("  %s: read %d, client mode %s, client check %s\n", what, rc, aworker_pool_client_mode() ? "yes" : "no",
-	       aworker_pool_client_check() == 0 ? "ok" : "refused");
-	CHECK((aworker_pool_client_check() == 0 ? 0 : 1) == expect);
+		 " asp a 2905 0 m3ua\n  remote-ip 127.0.0.1\n%s", worker);
+	rc = aworker_cfg_read_bsc(put("client.cfg", text));
+	check = aworker_cfg_check_bsc();
+	printf("  %s: read %d, A-worker %s, check %s\n", what, rc, aworker_enabled() ? "yes" : "no",
+	       check == 0 ? "ok" : "refused");
+	CHECK(rc == 0 && (check == 0) == expect_ok);
 }
 
-static void case_client_no_socket(void)
+static void case_check_no_socket(void)
 {
-	client_check_case("mode supervisor without supervisor-socket",
-			  " mode supervisor\n workers 1\n worker 0 cs7-instance 0\n", 1);
+	check_case("no supervisor-socket", "a-worker\n cs7-instance 0\n", false);
 }
 
-static void case_client_file_form(void)
+static void case_check_ok(void)
 {
-	client_check_case("mode supervisor with the file form",
-			  " mode supervisor\n supervisor-socket /run/x.sock\n workers 1\n"
-			  " worker 0 config-file /nonexistent/w0.cfg\n", 1);
-}
-
-static void case_client_shutdown(void)
-{
-	client_check_case("mode supervisor with on-worker-failure shutdown",
-			  " mode supervisor\n supervisor-socket /run/x.sock\n workers 1\n worker 0 cs7-instance 0\n"
-			  " on-worker-failure shutdown\n", 1);
-}
-
-static void case_client_ok(void)
-{
-	client_check_case("mode supervisor, inline, with a socket",
-			  " mode supervisor\n supervisor-socket /run/x.sock\n workers 1\n worker 0 cs7-instance 0\n", 0);
-}
-
-static void case_client_legacy(void)
-{
-	client_check_case("mode legacy (the default)", " workers 1\n worker 0 cs7-instance 0\n", 0);
-}
-
-static void case_release_window_0(void)
-{
-	unlink(path_of("main.cfg.sav"));
-	unlink(path_of("elsewhere.cfg"));
-	unlink(path_of("ctrl-elsewhere.cfg"));
-	expect_written(put("main.cfg",
-			   "log stderr\n"
-			   " logging level set-all notice\n"
-			   "a-worker-pool\n"
-			   " mode supervisor\n"
-			   " detach-release-timeout-ms 0\n"), "the release window 0 (and mode supervisor)");
-	pool_section("elsewhere.cfg", "detach-release-timeout-ms 0 (configured)");
+	check_case("with a supervisor-socket", "a-worker\n cs7-instance 0\n supervisor-socket /run/x.sock\n", true);
 }
 
 int main(int argc, char **argv)
@@ -518,25 +437,19 @@ int main(int argc, char **argv)
 	OSMO_ASSERT(osmo_ss7_init() == 0);
 	osmo_ss7_vty_init_asp(ctx);
 	osmo_sccp_vty_init();
-	aworker_pool_vty_init(ctx);
+	aworker_vty_init(ctx);
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	snprintf(g_dir, sizeof(g_dir), "%s/aworker_cfg_write.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
 	OSMO_ASSERT(mkdtemp(g_dir));
 
-	in_child("inline form: every write refused", case_inline);
-	in_child("inline form, BSC view does not parse: refused all the same", case_inline_parse_error);
-	in_child("no pool: writes as before", case_no_pool);
-	in_child("file form: writes as before", case_file_form);
-	in_child("file form with the S2-5 keys set: they are written back", case_session_keys);
-	in_child("only supervisor-socket: the section is written", case_socket_only);
-	in_child("detach-release-timeout-ms: not written after 'no'", case_release_window);
-	in_child("detach-release-timeout-ms 0: written (configured)", case_release_window_0);
-	in_child("mode supervisor: no socket", case_client_no_socket);
-	in_child("mode supervisor: file form", case_client_file_form);
-	in_child("mode supervisor: on-worker-failure shutdown", case_client_shutdown);
-	in_child("mode supervisor: accepted", case_client_ok);
-	in_child("mode legacy: not client mode", case_client_legacy);
+	in_child("with an A-worker: every write refused", case_worker);
+	in_child("with an A-worker, the BSC view does not parse: refused all the same", case_worker_parse_error);
+	in_child("no A-worker: writes as before", case_no_worker);
+	in_child("a section without 'cs7-instance' is no A-worker, and is written back", case_keys);
+	in_child("defaults are not written", case_defaults);
+	in_child("osmo-bsc's check: no socket", case_check_no_socket);
+	in_child("osmo-bsc's check: accepted", case_check_ok);
 
 	if (!failures) {
 		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);

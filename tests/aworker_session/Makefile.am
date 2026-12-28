@@ -55,4 +55,4 @@ aworker_wsplit_test_LDADD = \
 .PHONY: update_exp
 update_exp:
 	$(builddir)/aworker_session_test $(top_builddir)/src/a-worker/bsc-aworker > $(srcdir)/aworker_session_test.ok
-	$(builddir)/aworker_wsplit_test $(top_builddir)/src/a-worker/bsc-aworker $(top_builddir)/src/osmo-bsc/osmo-bsc > $(srcdir)/aworker_wsplit_test.ok
+	$(builddir)/aworker_wsplit_test $(top_builddir)/src/a-worker/bsc-aworker > $(srcdir)/aworker_wsplit_test.ok

@@ -245,12 +245,11 @@ AC_OUTPUT(
     tests/atlocal
     tests/abis/Makefile
     tests/acc/Makefile
-    tests/aworker_cfg_scan/Makefile
     tests/aworker_cfg_view/Makefile
     tests/aworker_cfg_write/Makefile
     tests/aworker_ipc/Makefile
-    tests/aworker_pool/Makefile
-    tests/aworker_proc/Makefile
+    tests/aworker_users/Makefile
+    tests/aworker_life/Makefile
     tests/aworker_snapshot/Makefile
     tests/aworker_worker/Makefile
     tests/aworker_supervisor/Makefile

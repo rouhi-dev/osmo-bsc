@@ -1,12 +1,11 @@
 SUBDIRS = \
 	abis \
 	acc \
-	aworker_cfg_scan \
 	aworker_cfg_view \
 	aworker_cfg_write \
 	aworker_ipc \
-	aworker_pool \
-	aworker_proc \
+	aworker_users \
+	aworker_life \
 	aworker_snapshot \
 	aworker_worker \
 	aworker_supervisor \

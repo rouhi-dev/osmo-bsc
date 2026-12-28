@@ -1,6 +1,6 @@
 #!/bin/bash
 # A-worker integration test (level L4) with the real programs: osmo-stp (libosmo-sigtran) as the M3UA peer, bsc-aworker
-# (Supervisor + worker) and osmo-bsc in supervisor mode, M3UA over SCTP on 127.0.0.1. Run it as a normal user on a
+# (Supervisor + worker) and osmo-bsc, M3UA over SCTP on 127.0.0.1. Run it as a normal user on a
 # machine (or in a container) where these programs and their libraries are installed; it needs the kernel's SCTP.
 #
 #   l4-sigtran-e2e.sh [--no-pidfd]       --no-pidfd: the Supervisor fences as on a kernel without pidfds (< 5.3)
@@ -26,7 +26,7 @@ trap cleanup EXIT
 res() { if [[ $1 == 0 ]]; then PASS=$((PASS + 1)); echo "[PASS] $2"; else FAIL=$((FAIL + 1)); echo "[FAIL] $2"; fi; }
 check() { local d=$1; shift; "$@"; res $? "$d"; }
 # a step the rest depends on: on failure, stop here
-require() { local d=$1; shift; "$@"; res $? "$d" || { echo "stopping: '$d' failed; logs in $D"; exit 1; }; }
+require() { local d=$1 rc; shift; "$@"; rc=$?; res $rc "$d"; ((rc == 0)) || { echo "stopping: '$d' failed; logs in $D"; exit 1; }; }
 # wait for our child pid to end within s seconds; one that does not is killed (and reported). Wait status in RS
 # (not echoed: in a $(...) subshell the pid would not be a child, and wait could not report it).
 reap() {
@@ -72,7 +72,7 @@ asp_gone() { ! asp_active; }
 vty_up() { vty 4239 "show cs7 instance 0 asp" >/dev/null 2>&1; }
 worker_pid() { pgrep -P "$SUP" | head -1; }
 worker_replaced() { local p; p=$(worker_pid); [[ -n "$p" && "$p" != "$W" ]]; }
-bsc_vty_pool() { vty 4242 "show a-worker-pool" 2>/dev/null | grep -q "worker 0"; }
+bsc_vty_show() { vty 4242 "show a-worker" 2>/dev/null | grep -q "A-worker: attached, incarnation"; }
 start_bsc() { osmo-bsc -c $D/bsc.cfg >> $D/bsc.log 2>&1 & BSC=$!; }
 
 cat > $D/stp.cfg <<EOF
@@ -117,10 +117,8 @@ msc 0
 network
  network country code 001
  mobile network code 01
-a-worker-pool
- mode supervisor
- workers 1
- worker 0 cs7-instance 0
+a-worker
+ cs7-instance 0
  restart-delay 1
  supervisor-socket $SOCK
  session-echo-interval 1
@@ -131,22 +129,22 @@ osmo-stp -c $D/stp.cfg > $D/stp.log 2>&1 & STP=$!
 require "osmo-stp up (VTY answers)" wait_for 10 vty_up
 hook=(); ((NO_PIDFD)) && hook=(--aworker-test-hook no-pidfd)
 bsc-aworker -c $D/bsc.cfg "${hook[@]}" > $D/sup.log 2>&1 & SUP=$!
-require "worker 0 READY" wait_for 30 status_has "worker 0: READY"
+require "worker READY" wait_for 30 status_has "worker: READY"
 require "ASP ACTIVE at the STP (M3UA over SCTP)" wait_for 15 asp_active
 W=$(worker_pid)
 check "the SCTP association is the worker's (pid $W) only" test "$(sctp_of "$W"):$(sctp_of $SUP)" == "1:0"
 
 start_bsc
 require "osmo-bsc attached: session ACTIVE" wait_for 30 status_has "session: ACTIVE"
-check "worker 0 attached to the session" wait_for 10 status_has "worker 0: READY, pid [0-9]+, incarnation 1, attached"
+check "worker attached to the session" wait_for 10 status_has "worker: READY, pid [0-9]+, incarnation 1, attached"
 check "osmo-bsc holds no SCTP association" test "$(sctp_of $BSC)" == 0
-check "osmo-bsc VTY answers 'show a-worker-pool'" wait_for 10 bsc_vty_pool
+check "osmo-bsc VTY answers 'show a-worker'" wait_for 10 bsc_vty_show
 
 echo "-- worker SIGKILLed"
 kill -9 "$W"
 check "worker restarted (new process)" wait_for 15 worker_replaced
 check "ASP ACTIVE again at the STP" wait_for 20 asp_active
-check "the restarted worker is attached again" wait_for 20 status_has "worker 0: READY, pid [0-9]+, incarnation 2, attached"
+check "the restarted worker is attached again" wait_for 20 status_has "worker: READY, pid [0-9]+, incarnation 2, attached"
 W=$(worker_pid)
 check "the new association is the new worker's (pid $W) only" test "$(sctp_of "$W"):$(sctp_of $SUP):$(sctp_of $BSC)" == "1:0:0"
 

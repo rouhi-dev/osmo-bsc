@@ -41,7 +41,8 @@
 #include <osmocom/bsc/paging.h>
 #include <osmocom/bsc/bssmap_reset.h>
 #include <osmocom/bsc/bsc_sccp_backend.h>
-#include <osmocom/bsc/aworker_pool.h>
+#include <osmocom/bsc/aworker_cfg.h>
+#include <osmocom/bsc/aworker_client.h>
 #include <osmocom/bsc/aworker_sccp_user.h>
 #include <osmocom/mgcp_client/mgcp_common.h>
 #include <osmocom/netif/ipa.h>
@@ -100,11 +101,15 @@ void osmo_bsc_sigtran_tx_reset_ack(const struct bsc_msc_data *msc)
 				 &msc->a.msc_addr, msg);
 }
 
-/* Find an MSC by its remote SCCP address */
-static struct bsc_msc_data *get_msc_by_addr(const struct osmo_sccp_addr *msc_addr)
+/* Find an MSC by its remote SCCP address on a given cs7 instance: the same MSC may be reached over several of them, each
+ * with an 'msc' of its own (and a RESET procedure of its own), see the check in osmo_bsc_sigtran_init(). */
+static struct bsc_msc_data *get_msc_by_addr(const struct osmo_ss7_instance *cs7, const struct osmo_sccp_addr *msc_addr)
 {
 	struct bsc_msc_data *msc;
+	uint32_t cs7_id = osmo_ss7_instance_get_id(cs7);
 	llist_for_each_entry(msc, msc_list, entry) {
+		if (msc->a.cs7_instance != cs7_id)
+			continue;
 		if (osmo_sccp_addr_ri_cmp(msc_addr, &msc->a.msc_addr) == 0)
 			return msc;
 	}
@@ -140,16 +145,17 @@ static int handle_data_from_msc(struct gsm_subscriber_connection *conn, struct m
 static int handle_unitdata_from_msc(const struct osmo_sccp_addr *msc_addr, struct msgb *msg,
 				    const struct bsc_sccp_user *user)
 {
-	struct osmo_ss7_instance *ss7;
-	struct bsc_msc_data *msc = get_msc_by_addr(msc_addr);
+	struct osmo_ss7_instance *ss7 = bsc_sccp_user_get_ss7(user);
+	struct bsc_msc_data *msc;
 	int rc = -EINVAL;
+
+	OSMO_ASSERT(ss7);
+	msc = get_msc_by_addr(ss7, msc_addr);
 
 	if (msc) {
 		msg->l3h = msgb_l2(msg);
 		rc = bsc_handle_udt(msc, msg, msgb_l2len(msg));
 	} else {
-		ss7 = bsc_sccp_user_get_ss7(user);
-		OSMO_ASSERT(ss7);
 		LOGP(DMSC, LOGL_NOTICE, "incoming unitdata data from unknown remote address: %s\n",
 		     osmo_sccp_addr_name(ss7, msc_addr));
 	}
@@ -159,7 +165,7 @@ static int handle_unitdata_from_msc(const struct osmo_sccp_addr *msc_addr, struc
 static int handle_notice_ind(struct osmo_ss7_instance *cs7, const struct osmo_scu_notice_param *ni)
 {
 	int rc = 0;
-	struct bsc_msc_data *msc = get_msc_by_addr(&ni->calling_addr);
+	struct bsc_msc_data *msc = get_msc_by_addr(cs7, &ni->calling_addr);
 	if (!msc) {
 		LOGP(DMSC, LOGL_DEBUG, "(calling_addr=%s) N-NOTICE.ind cause=%u='%s' importance=%u didn't match any MSC, ignoring\n",
 		     osmo_sccp_addr_dump(&ni->calling_addr),
@@ -189,7 +195,8 @@ static int handle_notice_ind(struct osmo_ss7_instance *cs7, const struct osmo_sc
 
 static int handle_n_connect_from_msc(struct bsc_sccp_user *user, struct osmo_scu_prim *scu_prim)
 {
-	struct bsc_msc_data *msc = get_msc_by_addr(&scu_prim->u.connect.calling_addr);
+	struct bsc_msc_data *msc = get_msc_by_addr(bsc_sccp_user_get_ss7(user),
+						   &scu_prim->u.connect.calling_addr);
 	struct bsc_sccp_inst *bsc_sccp = bsc_sccp_user_get_bsc_sccp(user);
 	struct gsm_subscriber_connection *conn;
 	int rc = 0;
@@ -685,7 +692,7 @@ void osmo_bsc_sigtran_reset(struct bsc_msc_data *msc)
 }
 
 /***********************************************************************
- * A-worker pool: reacting to what a worker reports
+ * A-worker: reacting to what the worker reports
  ***********************************************************************/
 
 /* Forget the SCCP connections of this MSC without disconnecting them: the SCCP connection state they refer to
@@ -702,7 +709,7 @@ static void msc_forget_sccp_conns(const struct bsc_msc_data *msc)
 	}
 }
 
-/* The worker that owns this user's cs7 instance is gone (crash, IPC failure or a refused bind). */
+/* The worker is gone (crash, IPC failure, the Supervisor's end). */
 static void a_worker_unavailable(struct bsc_sccp_user *user)
 {
 	uint32_t cs7_id = osmo_ss7_instance_get_id(bsc_sccp_user_get_ss7(user));
@@ -731,7 +738,7 @@ static void a_worker_available(struct bsc_sccp_user *user)
 	struct bsc_msc_data *msc;
 	bool have_info;
 
-	have_info = aworker_pool_cs7_info(cs7_id, &info);
+	have_info = aworker_client_cs7_info(cs7_id, &info);
 
 	llist_for_each_entry(msc, msc_list, entry) {
 		if (msc->a.sccp_user != user)
@@ -764,7 +771,7 @@ static void a_worker_tx_failed(struct bsc_sccp_user *user, const struct aworker_
 
 	if (f->ref_type == AWORKER_IPC_MT_TX_UNITDATA || f->conn_id == AWORKER_IPC_CONN_ID_NONE) {
 		/* Connectionless: the BSSMAP RESET FSM repeats its own RESET, and a lost RESET ACK or paging
-		 * message needs no action here beyond the log message the pool already wrote. */
+		 * message needs no action here beyond the log message already written. */
 		return;
 	}
 
@@ -824,8 +831,8 @@ int osmo_bsc_sigtran_init(struct llist_head *mscs)
 			msc->a.cs7_instance_valid = true;
 		} else {
 			s7i = osmo_ss7_instance_find(msc->a.cs7_instance);
-			if (!s7i && aworker_pool_enabled()) {
-				/* With a worker pool nothing else creates the instance: the main process has no
+			if (!s7i && aworker_enabled()) {
+				/* With an A-worker nothing else creates the instance: the main process has no
 				 * SCCP client, and it needs the instance for the point-code format, the address
 				 * book and as the key of the cs7 instance -> worker routing. */
 				LOG_MSC(msc, LOGL_NOTICE, "creating cs7 instance %u implicitly\n",
@@ -928,7 +935,7 @@ int osmo_bsc_sigtran_init(struct llist_head *mscs)
 
 		snprintf(inst_name, sizeof(inst_name), "A-%u-%s", inst_id, osmo_ss7_asp_protocol_name(used_proto));
 
-		if (aworker_pool_enabled()) {
+		if (aworker_enabled()) {
 			/* The A-worker owns the SIGTRAN stack of this cs7 instance: there is no SCCP instance in
 			 * this process. The main process keeps the conn_id registry, because it is the side that
 			 * allocates connection ids and knows the subscriber connections. */
@@ -936,15 +943,15 @@ int osmo_bsc_sigtran_init(struct llist_head *mscs)
 			     osmo_ss7_asp_protocol_name(used_proto), inst_id);
 			if (used_proto == OSMO_SS7_ASP_PROT_IPA) {
 				LOGP(DAWORKER, LOGL_FATAL,
-				     "cs7 instance %u runs SCCPlite (IPA), which the A-worker pool does not"
+				     "cs7 instance %u runs SCCPlite (IPA), which the A-worker does not"
 				     " support: SCCPlite carries MGCP and CTRL inside the SIGTRAN multiplex,"
-				     " so those would have to be proxied through the workers as well."
-				     " Use AoIP (M3UA), or do not configure 'a-worker-pool'.\n", inst_id);
+				     " so those would have to be proxied through the worker as well."
+				     " Use AoIP (M3UA), or do not configure 'a-worker'.\n", inst_id);
 				return -ENOTSUP;
 			}
 			if (!osmo_ss7_pc_is_valid(osmo_ss7_instance_get_primary_pc(inst))) {
 				LOGP(DAWORKER, LOGL_FATAL,
-				     "cs7 instance %u has no valid 'point-code'. With an A-worker pool the main"
+				     "cs7 instance %u has no valid 'point-code'. With an A-worker the main"
 				     " configuration file must set it, so that the local (BSC) SCCP address can"
 				     " be derived without an SCCP instance.\n", inst_id);
 				return -EINVAL;
@@ -1021,11 +1028,11 @@ int osmo_bsc_sigtran_init(struct llist_head *mscs)
 				inst_name, osmo_sccp_addr_name(inst, &msc->a.msc_addr));
 
 			/* Bind SCCP user. Bind only one user per cs7 instance and bsc_addr. */
-			if (aworker_pool_enabled()) {
+			if (aworker_enabled()) {
 				msc->a.sccp_user = aworker_sccp_user_find(inst_id, msc->a.bsc_addr.ssn);
 				LOG_MSC(msc, LOGL_NOTICE, "%s: %s\n", inst_name,
 					msc->a.sccp_user ? "user already registered for this cs7 instance"
-							 : "registering SCCP user with the A-worker pool");
+							 : "registering SCCP user with the A-worker");
 				if (!msc->a.sccp_user)
 					msc->a.sccp_user = aworker_sccp_user_bind(tall_bsc_ctx, inst, bsc_sccp,
 										  msc_name, sccp_sap_up,

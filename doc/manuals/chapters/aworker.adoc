@@ -1,0 +1,114 @@
+== A-worker: running the A interface SIGTRAN stack in a separate process
+
+By default OsmoBSC runs everything in one process, including the SIGTRAN stack of the A interface (SCTP, M3UA, SCCP).
+With an _A-worker_ that stack runs in a process of its own, started and supervised by a second program, `bsc-aworker`:
+
+* The *Supervisor* (`bsc-aworker -c osmo-bsc.cfg`) starts the worker, watches it, restarts it when it is lost, and
+  listens on the `supervisor-socket`.
+* The *worker*, a child of the Supervisor, owns one complete `cs7` instance: its ASPs, ASs and routes, the SCTP
+  associations and the SCCP connections.
+* *OsmoBSC* attaches to the worker through the Supervisor and keeps everything above SCCP: BSSAP, the subscriber
+  connections, paging, the BSSMAP RESET procedure, Abis and the MGW.
+
+The SCTP association towards the STP therefore outlives OsmoBSC: when OsmoBSC stops, crashes or is restarted, the worker
+releases the SCCP connections OsmoBSC left behind and keeps the ASP active; the new OsmoBSC attaches to it. When the
+worker is lost, OsmoBSC keeps its Abis links and rebuilds the MSC relationship with a BSSMAP RESET once the worker is
+back.
+
+Without an `a-worker` section OsmoBSC behaves as it does without this feature.
+
+=== Configuration
+
+Both programs read the same configuration file. The Supervisor uses only its `log`, `cs7` and `a-worker` sections;
+OsmoBSC reads everything but the transport nodes (`asp`, `as`, `listen`, routes) of the worker's `cs7` instance.
+
+----
+cs7 instance 0
+ point-code 0.23.3
+ asp asp-bsc 2905 0 m3ua
+  remote-ip 10.0.0.1
+  local-ip 10.0.0.2
+  role asp
+  transport-role client
+  no shutdown
+ sccp-address msc
+  routing-indicator PC
+  point-code 0.23.1
+a-worker
+ cs7-instance 0
+ supervisor-socket /run/osmocom/bsc-aworker.sock
+----
+
+Every MSC must be on the worker's `cs7` instance, and no other instance may have transport nodes. OsmoBSC and the
+Supervisor compare their configurations when OsmoBSC attaches; OsmoBSC ends with an error naming the first line that
+differs. After changing the `cs7` or `a-worker` section, restart both.
+
+The directory of the socket must exist, belong to the user the Supervisor runs as, and be writable by nobody else.
+OsmoBSC must run as the same user, or as root.
+
+`cs7-instance <0-15>`::
+  The `cs7` instance the worker owns. Without it there is no A-worker.
+`supervisor-socket PATH`::
+  Absolute path of the Supervisor's socket. Mandatory.
+`startup-timeout <1-600>`::
+  Seconds a started worker has to report its `cs7` instance; after that it is lost. Default 60.
+`restart-delay <0-600>`, `restart-delay-max <1-3600>`::
+  Delay of the restart after a loss; it doubles with each further loss in a row, up to the maximum. Defaults 5 and 60.
+`stable-time <1-3600>`::
+  A worker that was ready this long before it was lost starts over at `restart-delay`. Default 60.
+`max-restarts <1-32> window <1-86400>`::
+  The loss that would be restart N within the window makes the worker FAILED instead. Default 5 within 300 s, that is at
+  most 4 restarts.
+`echo-interval <1-3600>`, `echo-misses <1-100>`::
+  The Supervisor sends the worker an ECHO this often; a worker that misses this many in a row is killed and replaced.
+  Defaults 2 and 3.
+`session-echo-interval <1-3600>`, `session-echo-misses <1-100>`::
+  The same between OsmoBSC and the Supervisor. A missed ECHO is only reported: nothing is killed. Defaults 2 and 3.
+`detach-release-timeout-ms <0-600000>`::
+  How long a detaching worker waits for the MSC to confirm the releases of the connections OsmoBSC left, at most. The
+  detach ends as soon as all are confirmed. Default 2000.
+
+=== Operation
+
+Start `bsc-aworker` first; OsmoBSC waits for it if it is not there, retrying at intervals of 1 to 5 s.
+
+----
+bsc-aworker --control /run/osmocom/bsc-aworker.sock status
+bsc-aworker --control /run/osmocom/bsc-aworker.sock reset-worker
+bsc-aworker --control /run/osmocom/bsc-aworker.sock fence-session
+bsc-aworker --control /run/osmocom/bsc-aworker.sock shutdown
+----
+
+`status`:: The attached OsmoBSC and the worker's state.
+`reset-worker`:: Start a FAILED worker again.
+`fence-session`:: Kill (SIGKILL) an attached OsmoBSC that no longer responds, so that a new one can attach.
+`shutdown`:: Stop the worker and the Supervisor, like SIGTERM to the Supervisor.
+
+In OsmoBSC, `show a-worker` shows the session and the worker, and `a-worker reset` (enable node) forwards the reset. The
+ASP is not visible in OsmoBSC (`show cs7 instance 0 asp`); follow the transport in the Supervisor's log, to which the
+worker writes as well.
+
+==== Failures
+
+[cols="1,3",options="header"]
+|===
+|What fails |What happens
+|OsmoBSC stops, crashes or is restarted |The worker releases its SCCP connections and stays connected to the STP; the next OsmoBSC attaches.
+|OsmoBSC hangs |Reported as UNRESPONSIVE; no other OsmoBSC is admitted until it ends or is fenced.
+|The worker crashes or hangs |OsmoBSC drops the calls and SMS on the A interface and keeps Abis. The Supervisor restarts the worker; OsmoBSC sends a BSSMAP RESET.
+|The worker fails repeatedly |FAILED (`restart-limit`) until `reset-worker`.
+|The worker cannot use its configuration |FAILED (`config`, `ownership`) at once. Its configuration is the one the Supervisor read at its start, so correcting it needs a restart of the Supervisor.
+|The Supervisor ends for any reason |The worker ends with it, and with it the SCTP association. OsmoBSC keeps running and attaches to the next Supervisor.
+|===
+
+Nothing restarts the Supervisor by itself; run it under a service manager.
+
+A transmit request handed to the worker is never repeated: if it cannot be carried out, OsmoBSC releases the connection
+it belongs to.
+
+=== Limitations
+
+* One worker, one `cs7` instance. All MSCs are reached through it.
+* SCCPlite (`asp-protocol ipa`), SUA and the Lb interface (`smlc enable`) are not supported together with an A-worker.
+* OsmoBSC cannot write its configuration file (`write file`) while an A-worker is configured: it does not hold the
+  worker's part of it.

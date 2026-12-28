@@ -32,7 +32,7 @@
 #include <osmocom/bsc/lcs_loc_req.h>
 #include <osmocom/bsc/bssmap_reset.h>
 #include <osmocom/bsc/bsc_sccp_backend.h>
-#include <osmocom/bsc/aworker_pool.h>
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/gsm_data.h>
 
 /* Send reset to SMLC */
@@ -436,13 +436,13 @@ static int lb_start(void)
 		return -EALREADY;
 
 	/* The Lb interface runs its own ASP and SCTP association through osmo_sccp_simple_client_on_ss7_id()
-	 * below. With an A-worker pool the SIGTRAN stack belongs to the workers, and the main process must not
-	 * open an association of its own; routing Lb through a worker would additionally need the SCCP user to
-	 * be bound and unbound while the pool is running, which the A interface does not do. Reject the
+	 * below. With an A-worker the SIGTRAN stack belongs to that process, and osmo-bsc must not
+	 * open an association of its own; routing Lb through the worker would additionally need the SCCP user to
+	 * be bound and unbound while the worker is attached, which the A interface does not do. Reject the
 	 * combination instead of silently opening an association here. */
-	if (aworker_pool_enabled()) {
+	if (aworker_enabled()) {
 		LOGP(DLCS, LOGL_ERROR, "Cannot start the Lb interface: it is not supported together with"
-		     " 'a-worker-pool', which gives the SIGTRAN stack to the A-worker processes.\n");
+		     " 'a-worker', which gives the SIGTRAN stack to the A-worker process.\n");
 		return -ENOTSUP;
 	}
 

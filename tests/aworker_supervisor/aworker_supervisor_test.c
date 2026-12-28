@@ -1,4 +1,4 @@
-/* Tests of the A-worker Supervisor's configuration (S2-3): aworker_pool_supervisor_read_config() */
+/* Tests of the A-worker Supervisor's configuration: aworker_cfg_read_supervisor() */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -16,10 +16,10 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* C: one main configuration file per case, read by aworker_pool_supervisor_read_config() in a child process of its own
- * (the pool configuration, the VTY and the log targets are per process). The child initialises what the Supervisor
+/* C: one main configuration file per case, read by aworker_cfg_read_supervisor() in a child process of its own
+ * (the A-worker configuration, the VTY and the log targets are per process). The child initialises what the Supervisor
  * initialises -- logging with the shared categories, the VTY node set for parsing (no VTY server) -- reads the file,
- * and reports to this process what it found: the result, the pool configuration, whether any cs7 instance exists
+ * and reports to this process what it found: the result, the A-worker configuration, whether any cs7 instance exists
  * (the Supervisor parses none), and the log targets created. What it printed on stderr is checked for the reason.
  * Linked against libaworker only (no BSC). */
 
@@ -44,9 +44,9 @@
 #include <osmocom/vty/logging.h>
 #include <osmocom/vty/vty.h>
 
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_cfg_view.h>
 #include <osmocom/bsc/aworker_log.h>
-#include <osmocom/bsc/aworker_pool.h>
 
 static char g_dir[256];
 static unsigned int failures;
@@ -103,7 +103,7 @@ static char *slurp(const char *path)
 /* The child: initialise as the Supervisor does, read, report. Never returns. */
 static void child(const char *cfg)
 {
-	struct aworker_pool_cfg *pc;
+	struct aworker_cfg *pc;
 	void *ctx = talloc_named_const(NULL, 0, "supervisor");
 	char log_path[300];
 	unsigned int i, cs7 = 0;
@@ -119,20 +119,17 @@ static void child(const char *cfg)
 	OSMO_ASSERT(osmo_ss7_init() == 0);
 	osmo_ss7_vty_init_asp(ctx);
 	osmo_sccp_vty_init();
-	aworker_pool_vty_init(ctx);
+	aworker_vty_init(ctx);
 
-	rc = aworker_pool_supervisor_read_config(cfg);
-	pc = aworker_pool_cfg();
+	rc = aworker_cfg_read_supervisor(cfg);
+	pc = aworker_cfg();
 	for (i = 0; i < 16; i++)
 		cs7 += osmo_ss7_instance_find(i) != NULL;
 	path_of(log_path, sizeof(log_path), "supervisor.log");
-	printf("    result %s; supervisor mode %s; workers %u", rc == 0 ? "0" : rc == -EINVAL ? "-EINVAL" : "other",
-	       aworker_pool_supervisor_mode() ? "yes" : "no", pc->num_workers);
-	for (i = 0; i < pc->num_workers && i < 16; i++)
-		printf("%s%u->cs7 %u", i ? ", " : " (", i, pc->has_cs7_instance[i] ? pc->cs7_instance[i] : 99);
-	printf("%s; restart-delay %u; cs7 instances in this process %u; log file target %s\n",
-	       pc->num_workers ? ")" : "", pc->restart_delay, cs7,
-	       log_target_find(LOG_TGT_TYPE_FILE, log_path) ? "yes" : "no");
+	printf("    result %s; A-worker %s; restart-delay %u; cs7 instances in this process %u; log file target %s\n",
+	       rc == 0 ? "0" : rc == -EINVAL ? "-EINVAL" : "other",
+	       aworker_enabled() ? pc->cs7_instance == 0 ? "of cs7 instance 0" : "of ANOTHER cs7 instance" : "none",
+	       pc->restart_delay, cs7, log_target_find(LOG_TGT_TYPE_FILE, log_path) ? "yes" : "no");
 	fflush(stdout);
 	_exit(rc == 0 ? 0 : 1);
 }
@@ -171,7 +168,7 @@ static void c_case(const char *label, const char *cfg_text, int expect_rc, const
 	}
 }
 
-/* An inline pool of two workers; @LOG@ is replaced by a 'log file' path in the test directory; BSC-only sections
+/* An A-worker; @LOG@ is replaced by a 'log file' path in the test directory; BSC-only sections
  * (line vty, e1_input, network, msc) are present, as in a real osmo-bsc.cfg. */
 static const char *cfg_ok =
 	"log stderr\n"
@@ -195,14 +192,9 @@ static const char *cfg_ok =
 	"  transport-role client\n"
 	"cs7 instance 1\n"
 	" point-code 0.23.4\n"
-	" asp asp-w1 2905 0 m3ua tcp\n"
-	"  remote-ip 127.0.0.1\n"
-	"  role asp\n"
-	"  transport-role client\n"
-	"a-worker-pool\n"
-	" workers 2\n"
-	" worker 0 cs7-instance 0\n"
-	" worker 1 cs7-instance 1\n"
+	"a-worker\n"
+	" cs7-instance 0\n"
+	" supervisor-socket /run/x/s.sock\n"
 	" restart-delay 3\n"
 	"network\n"
 	" network country code 001\n"
@@ -240,93 +232,42 @@ int main(int argc, char **argv)
 	OSMO_ASSERT(mkdtemp(g_dir));
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
-	printf("C: the Supervisor's configuration (aworker_pool_supervisor_read_config())\n");
+	printf("C: the Supervisor's configuration (aworker_cfg_read_supervisor())\n");
 
 	t = variant(NULL, NULL);
-	c_case("inline pool of two workers, with BSC-only sections", t, 0, NULL);
+	c_case("an A-worker, with BSC-only sections", t, 0, NULL);
 	talloc_free(t);
-	printf("  (only the log targets and 'a-worker-pool' are parsed: no cs7 instance in the Supervisor; its 'log file'"
+	printf("  (only the log targets and 'a-worker' are parsed: no cs7 instance in the Supervisor; its 'log file'"
 	       " target exists)\n");
 
-	t = variant(" worker 0 cs7-instance 0\n worker 1 cs7-instance 1\n",
-		    " worker 0 config-file /etc/w0.cfg\n worker 1 config-file /etc/w1.cfg\n");
-	/* A file-form pool may not have transport nodes in the main file: drop them, so only D-S1 is at stake. */
-	{
-		char *u = t, *a;
-		while ((a = strstr(u, " asp asp-w"))) {
-			char *e = strstr(a, "  transport-role client\n") + strlen("  transport-role client\n");
-			memmove(a, e, strlen(e) + 1);
-		}
-	}
-	c_case("file form ('worker N config-file FILE')", t, 1, "the Supervisor accepts only the inline form");
+	t = variant("a-worker\n cs7-instance 0\n supervisor-socket /run/x/s.sock\n restart-delay 3\n", "");
+	c_case("no 'a-worker' section", t, 1, "it configures no A-worker");
 	talloc_free(t);
-
-	t = variant(" worker 1 cs7-instance 1\n", " worker 1 config-file /etc/w1.cfg\n");
-	c_case("both forms in one pool", t, 1, "all workers of a pool use the same form");
+	t = variant(" cs7-instance 0\n", "");
+	c_case("without 'cs7-instance'", t, 1, "it configures no A-worker");
 	talloc_free(t);
-
-	t = variant("a-worker-pool\n workers 2\n worker 0 cs7-instance 0\n worker 1 cs7-instance 1\n restart-delay 3\n",
-		    "");
-	c_case("no 'a-worker-pool' section", t, 1, "it configures no A-worker pool");
+	t = variant(" supervisor-socket /run/x/s.sock\n", "");
+	c_case("without 'supervisor-socket'", t, 1, "needs 'supervisor-socket PATH'");
 	talloc_free(t);
-
-	t = variant(" workers 2\n worker 0 cs7-instance 0\n worker 1 cs7-instance 1\n", " workers 0\n");
-	c_case("'workers 0'", t, 1, "it configures no A-worker pool");
+	t = variant(" supervisor-socket /run/x/s.sock\n", " supervisor-socket x/s.sock\n");
+	c_case("a 'supervisor-socket' that is not an absolute path", t, 1, "cannot be parsed");
 	talloc_free(t);
-
-	/* Also without instance 1's transport: otherwise the asp in an instance no worker owns is refused first. */
-	t = variant(" worker 1 cs7-instance 1\n", "");
-	{
-		char *a = strstr(t, " asp asp-w1");
-		char *e = strstr(a, "  transport-role client\n") + strlen("  transport-role client\n");
-		memmove(a, e, strlen(e) + 1);
-	}
-	c_case("'workers 2' with only worker 0 declared", t, 1, "worker 1 has no 'worker 1 cs7-instance <N>'");
-	talloc_free(t);
-
-	t = variant(" restart-delay 3\n", " restart-delay 3\n on-worker-failure shutdown\n");
-	c_case("'on-worker-failure shutdown' (D-S8)", t, 1, "'on-worker-failure shutdown' is not allowed for the"
-	       " Supervisor (D-S8)");
-	talloc_free(t);
-
-	t = variant(" restart-delay 3\n", " restart-delay 3\n on-worker-failure restart\n");
-	c_case("'on-worker-failure restart'", t, 0, NULL);
+	t = variant("a-worker\n cs7-instance 0\n", "a-worker-pool\n workers 1\n worker 0 cs7-instance 0\n");
+	c_case("the section of an A-worker pool", t, 1, "it configures no A-worker");
 	talloc_free(t);
 
 	c_case("no such file", NULL, 1, "cannot read it: No such file or directory");
 
 	t = variant("cs7 instance 0\n", "cs7 instance 5\n asp asp-x 2905 0 m3ua tcp\n  remote-ip 127.0.0.1\ncs7 instance 0\n");
-	c_case("an asp in a cs7 instance no worker owns", t, 1, "cs7 instance 5");
+	c_case("an asp in another cs7 instance", t, 1, "only allowed in cs7 instance 0");
 	talloc_free(t);
 
 	t = variant(" restart-delay 3\n", " restart-delay soon\n");
-	c_case("an invalid 'a-worker-pool' command", t, 1, "cannot be parsed");
+	c_case("an invalid 'a-worker' command", t, 1, "cannot be parsed");
 	talloc_free(t);
 
 	t = variant(" logging level set-all info\n", " logging level set-all info\n logging nonsense\n");
 	c_case("an invalid command in a log target", t, 1, "cannot be parsed");
-	talloc_free(t);
-
-	/* S2-6, D-S9 (decided: default 2000 ms): a session socket without the release window takes the default */
-	t = variant(" worker 1 cs7-instance 1\n", " worker 1 cs7-instance 1\n supervisor-socket /run/x/s.sock\n");
-	c_case("supervisor-socket without detach-release-timeout-ms (the default applies)", t, 0, NULL);
-	talloc_free(t);
-	t = variant(" worker 1 cs7-instance 1\n", " worker 1 cs7-instance 1\n supervisor-socket /run/x/s.sock\n"
-		    " detach-release-timeout-ms 500\n");
-	c_case("supervisor-socket with detach-release-timeout-ms", t, 0, NULL);
-	talloc_free(t);
-	/* S2-7: 'mode supervisor' is what osmo-bsc reads; the Supervisor accepts it (and notes its absence) */
-	t = variant(" worker 1 cs7-instance 1\n", " worker 1 cs7-instance 1\n mode supervisor\n supervisor-socket /run/x/s.sock\n");
-	c_case("mode supervisor", t, 0, NULL);
-	{
-		char e[300];
-		path_of(e, sizeof(e), "stderr.txt");
-		CHECK(!strstr(slurp(e), "does not say 'mode supervisor'"));
-	}
-	talloc_free(t);
-	t = variant(" worker 1 cs7-instance 1\n", " worker 1 cs7-instance 1\n mode legacy\n");
-	c_case("mode legacy: accepted, with a note that osmo-bsc would run its own workers", t, 0,
-	       "does not say 'mode supervisor'");
 	talloc_free(t);
 
 	if (!failures) {

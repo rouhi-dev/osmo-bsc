@@ -1,0 +1,64 @@
+OsmoBSC> enable
+OsmoBSC# configure terminal
+OsmoBSC(config)# a-worker
+OsmoBSC(config-a-worker)# list
+...
+  cs7-instance <0-15>
+  no cs7-instance
+...
+  supervisor-socket PATH
+...
+  session-echo-interval <1-3600>
+  session-echo-misses <1-100>
+  detach-release-timeout-ms <0-600000>
+...
+
+OsmoBSC(config-a-worker)# cs7-instance 16
+% Unknown command.
+OsmoBSC(config-a-worker)# cs7-instance 0
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# supervisor-socket run/bsc-aworker.sock
+% supervisor-socket must be an absolute path
+OsmoBSC(config-a-worker)# supervisor-socket /xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+% supervisor-socket is too long (at most 107 characters)
+OsmoBSC(config-a-worker)# supervisor-socket /run/osmocom/bsc-aworker.sock
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# session-echo-interval 0
+% Unknown command.
+OsmoBSC(config-a-worker)# session-echo-misses 101
+% Unknown command.
+OsmoBSC(config-a-worker)# echo-interval 0
+% Unknown command.
+OsmoBSC(config-a-worker)# detach-release-timeout-ms 600001
+% Unknown command.
+OsmoBSC(config-a-worker)# session-echo-interval 5
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# session-echo-misses 4
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# echo-interval 3
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# echo-misses 5
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# restart-delay 7
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# max-restarts 3 window 100
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# detach-release-timeout-ms 250
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# show running-config
+...
+a-worker
+ cs7-instance 0
+ restart-delay 7
+ max-restarts 3 window 100
+ echo-interval 3
+ echo-misses 5
+ supervisor-socket /run/osmocom/bsc-aworker.sock
+ session-echo-interval 5
+ session-echo-misses 4
+ detach-release-timeout-ms 250
+...
+
+OsmoBSC(config-a-worker)# no cs7-instance
+% Changes to 'a-worker' take effect after restarting bsc-aworker and osmo-bsc
+OsmoBSC(config-a-worker)# end

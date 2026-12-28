@@ -44,9 +44,9 @@
 #include <osmocom/vty/vty.h>
 
 #include <osmocom/bsc/aworker_canon.h>
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_cfg_view.h>
 #include <osmocom/bsc/aworker_log.h>
-#include <osmocom/bsc/aworker_pool.h>
 
 static char g_dir[256];
 static unsigned int failures;
@@ -73,7 +73,7 @@ static struct vty_app_info vty_info = {
 enum reader { SUPERVISOR, BSC };
 
 /* Only sections both readers can parse in this test (the BSC's own nodes -- network, msc, ... -- are not installed
- * here; part P/C exclusion of BSC-only sections is shown with 'log' and with a cs7 instance no worker owns). */
+ * here; part P/C exclusion of BSC-only sections is shown with 'log' and with a cs7 instance the worker does not own). */
 static const char *base =
 	"! a comment\n"
 	"log stderr\n"
@@ -85,21 +85,14 @@ static const char *base =
 	"  local-ip 127.0.0.1\n"
 	"  role asp\n"
 	"  transport-role client\n"
-	"cs7 instance 1\n"
-	" point-code 0.23.4\n"
-	" sccp-address msc1\n"
+	" sccp-address msc0\n"
 	"  routing-indicator PC\n"
 	"  point-code 0.23.1\n"
-	" asp asp-w1 2905 0 m3ua\n"
-	"  remote-ip 127.0.0.2\n"
-	"  role asp\n"
-	"  transport-role client\n"
 	"cs7 instance 5\n"
 	" point-code 0.23.6\n"
-	"a-worker-pool\n"
-	" workers 2\n"
-	" worker 0 cs7-instance 0\n"
-	" worker 1 cs7-instance 1\n";
+	"a-worker\n"
+	" cs7-instance 0\n"
+	" supervisor-socket /run/a.sock\n";
 
 /* base with one substring replaced (old must occur exactly once), talloc'ed. */
 static char *variant(const char *old, const char *new)
@@ -138,18 +131,18 @@ static void child(enum reader r, const char *cfg, const char *out)
 	OSMO_ASSERT(osmo_ss7_init() == 0);
 	osmo_ss7_vty_init_asp(ctx);
 	osmo_sccp_vty_init();
-	aworker_pool_vty_init(ctx);
+	aworker_vty_init(ctx);
 
 	if (r == SUPERVISOR)
-		rc = aworker_pool_supervisor_read_config(cfg);
+		rc = aworker_cfg_read_supervisor(cfg);
 	else
-		rc = aworker_pool_prescan_config(cfg) ?: aworker_pool_read_config(cfg);
+		rc = aworker_cfg_prescan(cfg) ?: aworker_cfg_read_bsc(cfg);
 	f = fopen(out, "w");
 	OSMO_ASSERT(f);
 	if (rc < 0) {
 		fprintf(f, "NONE the configuration was refused (%d)", rc);
 	} else {
-		doc = aworker_pool_canon_document(ctx, &len, why, sizeof(why));
+		doc = aworker_cfg_canon_document(ctx, &len, why, sizeof(why));
 		if (doc) {
 			OSMO_ASSERT(fwrite(doc, 1, len, f) == len);
 		} else {
@@ -237,10 +230,7 @@ static void differs(const char *label, enum reader r, const char *cfg_text, unsi
 
 static void test_n(void)
 {
-	struct aworker_pool_cfg fc = {
-		.num_workers = 1, .startup_timeout = 60, .session_echo_interval = 2, .session_echo_misses = 3,
-	};
-	struct aworker_cfg_model m = {};
+	static const char *own = " cs7-instance 0\n";
 	char *t, *d, why[300];
 	size_t len;
 	unsigned int n;
@@ -248,28 +238,28 @@ static void test_n(void)
 	printf("N1: the reference document (Supervisor's reader)\n");
 	g_ref = build(SUPERVISOR, base, &g_ref_len);
 	printf("%s", g_ref);
-	CHECK(!strncmp(g_ref, "aworker-canonical-config 5\n", 27));
+	CHECK(!strncmp(g_ref, "aworker-single-canonical-config 1\n", 34));
 
-	printf("N2: the same configuration read by osmo-bsc's inline reader gives the same document\n");
+	printf("N2: the same configuration read by osmo-bsc gives the same document\n");
 	same("BSC view", BSC, base);
 
 	printf("N3: defaults are explicit: writing a default value changes nothing\n");
-	t = variant(" workers 2\n", " workers 2\n restart-delay 5\n startup-timeout 60\n session-echo-interval 2\n"
-		    " session-echo-misses 3\n max-restarts 5 window 300\n on-worker-failure restart\n"
-		    " detach-release-timeout-ms 2000\n mode legacy\n echo-interval 2\n echo-misses 3\n");
+	t = variant(own, " cs7-instance 0\n restart-delay 5\n restart-delay-max 60\n stable-time 60\n startup-timeout 60\n"
+		    " session-echo-interval 2\n session-echo-misses 3\n max-restarts 5 window 300\n"
+		    " detach-release-timeout-ms 2000\n echo-interval 2\n echo-misses 3\n");
 	same("all defaults written out", SUPERVISOR, t);
 	same("all defaults written out (BSC)", BSC, t);
 	talloc_free(t);
 
 	printf("N4: representation, not text: comments, blank lines, extra and trailing spaces\n");
-	t = variant("  remote-ip 127.0.0.2\n", "\n ! comment inside the subtree\n  remote-ip    127.0.0.2   \n\n");
+	t = variant("  remote-ip 127.0.0.1\n", "\n ! comment inside the subtree\n  remote-ip    127.0.0.1   \n\n");
 	same("cs7 subtree reformatted", SUPERVISOR, t);
 	talloc_free(t);
-	t = variant(" worker 1 cs7-instance 1\n", " worker 1    cs7-instance   1\n");
-	same("a-worker-pool line reformatted", BSC, t);
+	t = variant(own, " cs7-instance    0\n");
+	same("a-worker line reformatted", BSC, t);
 	talloc_free(t);
 
-	printf("N5: what is not part of the document: logging, and a cs7 instance no worker owns\n");
+	printf("N5: what is not part of the document: logging, and a cs7 instance the worker does not own\n");
 	t = variant(" logging level set-all notice\n", " logging level set-all debug\n logging print category 1\n");
 	same("log section changed", SUPERVISOR, t);
 	talloc_free(t);
@@ -278,45 +268,37 @@ static void test_n(void)
 	talloc_free(t);
 
 	printf("N6: every difference that is part of the document is found, at its line\n");
-	t = variant(" workers 2\n", " workers 2\n restart-delay 6\n");
-	differs("restart-delay 6", SUPERVISOR, t, 8, "part P");
+	{
+		static const struct { const char *line; unsigned int at; } key[] = {
+			{ " startup-timeout 61\n", 4 }, { " restart-delay 6\n", 5 }, { " restart-delay-max 61\n", 6 },
+			{ " stable-time 61\n", 7 }, { " max-restarts 5 window 301\n", 8 }, { " max-restarts 6 window 300\n", 8 },
+			{ " echo-interval 5\n", 9 }, { " echo-misses 4\n", 10 }, { " session-echo-interval 5\n", 11 },
+			{ " session-echo-misses 4\n", 12 }, { " detach-release-timeout-ms 0\n", 13 },
+		};
+		unsigned int i;
+		for (i = 0; i < ARRAY_SIZE(key); i++) {
+			char add[100];
+			snprintf(add, sizeof(add), " cs7-instance 0\n%s", key[i].line);
+			t = variant(own, add);
+			*strchr(add + 17, '\n') = '\0';
+			differs(add + 17, i % 2 ? BSC : SUPERVISOR, t, key[i].at, "part P");
+			talloc_free(t);
+		}
+	}
+	t = variant("/run/a.sock", "/run/b.sock");
+	differs("supervisor-socket", SUPERVISOR, t, 3, "part P");
 	talloc_free(t);
-	t = variant(" workers 2\n", " workers 2\n session-echo-interval 5\n");
-	differs("session-echo-interval 5", BSC, t, 15, "part P");
-	talloc_free(t);
-	t = variant(" workers 2\n", " workers 2\n echo-interval 5\n");
-	differs("echo-interval 5 (worker ECHO, version 5)", SUPERVISOR, t, 13, "part P");
-	talloc_free(t);
-	t = variant(" workers 2\n", " workers 2\n echo-misses 4\n");
-	differs("echo-misses 4 (worker ECHO, version 5)", BSC, t, 14, "part P");
-	talloc_free(t);
-	t = variant(" workers 2\n", " workers 2\n detach-release-timeout-ms 0\n");
-	differs("detach-release-timeout-ms 0 (against the default 2000)", BSC, t, 17, "part P");
-	talloc_free(t);
-	t = variant(" workers 2\n", " mode supervisor\n workers 2\n");
-	differs("mode supervisor", BSC, t, 2, "part P");
-	talloc_free(t);
-	/* (the Supervisor's reader requires the release window with a socket, S2-6) */
-	t = variant(" workers 2\n", " workers 2\n supervisor-socket /run/x.sock\n detach-release-timeout-ms 0\n");
-	differs("supervisor-socket set", SUPERVISOR, t, 6, "part P");
-	talloc_free(t);
-	t = variant("  remote-ip 127.0.0.2\n", "  remote-ip 127.0.0.3\n");
-	differs("worker 1's remote-ip", BSC, t, 31, "part C (cs7 configuration of worker 1)");
+	t = variant("  remote-ip 127.0.0.1\n", "  remote-ip 127.0.0.3\n");
+	differs("remote-ip", BSC, t, 17, "part C");
 	talloc_free(t);
 	t = variant("  remote-ip 127.0.0.1\n  local-ip 127.0.0.1\n", "  local-ip 127.0.0.1\n  remote-ip 127.0.0.1\n");
-	differs("worker 0's commands reordered", SUPERVISOR, t, 21, "part C (cs7 configuration of worker 0)");
+	differs("commands reordered", SUPERVISOR, t, 17, "part C");
 	talloc_free(t);
-	t = variant(" point-code 0.23.4\n", " point-code 188\n");
-	differs("the same point code spelled differently (a false mismatch, CD-1)", SUPERVISOR, t, 26,
-		"part C (cs7 configuration of worker 1)");
+	t = variant(" point-code 0.23.3\n", " point-code 187\n");
+	differs("the same point code spelled differently (a false mismatch)", SUPERVISOR, t, 15, "part C");
 	talloc_free(t);
-	t = variant(" worker 0 cs7-instance 0\n worker 1 cs7-instance 1\n",
-		    " worker 0 cs7-instance 1\n worker 1 cs7-instance 0\n");
-	differs("workers swapped", BSC, t, 4, "part P");
-	talloc_free(t);
-	t = variant("  role asp\n  transport-role client\ncs7 instance 1\n",
-		    "  role asp\n  transport-role client\n  no shutdown\ncs7 instance 1\n");
-	differs("a command added to worker 0's asp", SUPERVISOR, t, 25, "part C (cs7 configuration of worker 0)");
+	t = variant("  transport-role client\n", "  transport-role client\n  no shutdown\n");
+	differs("a command added to the asp", SUPERVISOR, t, 21, "part C");
 	talloc_free(t);
 
 	printf("N7: aworker_canon_compare()\n");
@@ -329,21 +311,20 @@ static void test_n(void)
 	n = aworker_canon_compare("a\nb\n", 4, "a\nb", 3, why, sizeof(why));
 	printf("  no final newline: %u, %s\n", n, why);
 	CHECK(n == 2);
-	n = aworker_canon_compare("aworker-canonical-config 1\n", 27, "aworker-canonical-config 2\n", 27, why, sizeof(why));
+	n = aworker_canon_compare("aworker-single-canonical-config 1\n", 34,
+				  "aworker-single-canonical-config 2\n", 34, why, sizeof(why));
 	printf("  another representation version: %u, %s\n", n, why);
 	CHECK(n == 1 && strstr(why, "part H"));
 
-	printf("N8: no document for the file form\n");
-	fc.cfg_file[0] = "/etc/w0.cfg";
-	d = aworker_canon_build(g_ctx, &fc, &m, &len, why, sizeof(why));
-	printf("  file form: %s (%s)\n", d ? "a document (WRONG)" : "none", why);
-	CHECK(!d && strstr(why, "inline form"));
-	t = variant(NULL, NULL);
+	n = aworker_canon_compare(g_ref, g_ref_len, "aworker-canonical-config 5\n", 27, why, sizeof(why));
+	printf("  the document of an A-worker pool: %u, %s\n", n, why);
+	CHECK(n == 1 && strstr(why, "part H"));
+
+	printf("N8: no document without an A-worker\n");
 	d = build(BSC, "log stderr\n logging level set-all notice\n", &len);
-	printf("  no pool: %s\n", d);
+	printf("  %s\n", d);
 	CHECK(!strncmp(d, "NONE ", 5));
 	talloc_free(d);
-	talloc_free(t);
 }
 
 int main(int argc, char **argv)

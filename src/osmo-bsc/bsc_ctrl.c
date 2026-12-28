@@ -48,7 +48,7 @@
 #include <osmocom/bsc/ctrl.h>
 #include <osmocom/bsc/handover_ctrl.h>
 #include <osmocom/bsc/neighbor_ident.h>
-#include <osmocom/bsc/aworker_pool.h>
+#include <osmocom/bsc/aworker_cfg.h>
 
 static int verify_net_apply_config_file(struct ctrl_cmd *cmd, const char *value, void *_data)
 {
@@ -107,9 +107,9 @@ CTRL_CMD_DEFINE_WO(net_apply_config_file, "apply-config-file");
 
 static int verify_net_write_config_file(struct ctrl_cmd *cmd, const char *value, void *_data)
 {
-	/* Inline A-worker form: the running configuration lacks the workers' nodes, so writing it -- 'overwrite' over
+	/* With an A-worker the running configuration lacks the worker's nodes, so writing it -- 'overwrite' over
 	 * the config file it was read from, or to any PATH -- is refused before anything is written. */
-	const char *refusal = aworker_pool_config_write_refusal();
+	const char *refusal = aworker_cfg_write_refusal();
 
 	if (refusal) {
 		cmd->reply = talloc_strdup(cmd, refusal);

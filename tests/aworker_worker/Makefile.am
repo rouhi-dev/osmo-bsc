@@ -31,7 +31,7 @@ aworker_worker_test_SOURCES = \
 	$(NULL)
 
 # What the worker in the child process does is recorded through -Wl,--wrap (see the test): whether it parses its
-# configuration at all, and the view check's result (one case bypasses it). Unarmed, the wrappers only record.
+# configuration at all, and the view check's result. The wrappers only record.
 aworker_worker_test_LDFLAGS = \
 	$(AM_LDFLAGS) \
 	-Wl,--wrap=vty_read_config_filep \
@@ -49,4 +49,4 @@ aworker_worker_test_LDADD = \
 
 .PHONY: update_exp
 update_exp:
-	$(builddir)/aworker_worker_test $(top_builddir)/src/osmo-bsc/osmo-bsc > $(srcdir)/aworker_worker_test.ok
+	$(builddir)/aworker_worker_test > $(srcdir)/aworker_worker_test.ok

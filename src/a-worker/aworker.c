@@ -40,37 +40,25 @@
 #include <osmocom/vty/vty.h>
 
 #include <osmocom/bsc/aworker.h>
-#include <osmocom/bsc/aworker_cfg_scan.h>
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_cfg_view.h>
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
-#include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/aworker_log.h>
 #include <osmocom/bsc/aworker_snapshot.h>
 
-/* One cs7 instance this worker owns, with its SCCP instance. */
-struct aworker_cs7 {
-	struct llist_head entry;
-	struct osmo_ss7_instance *ss7;
-	uint32_t cs7_id;
-	enum osmo_ss7_asp_protocol proto;
-	unsigned int num_as;
-	struct osmo_sccp_instance *sccp;
-};
-
-/* One SCCP User the main process asked this worker to bind. */
+/* One SCCP User the BSC asked this worker to bind. */
 struct aworker_wuser {
 	struct llist_head entry;
-	uint32_t user_ref;		/*!< assigned by the main process */
+	uint32_t user_ref;		/*!< assigned by the BSC */
 	uint32_t cs7_id;
 	uint16_t ssn;
 	char name[AWORKER_IPC_MAX_USER_NAME + 1];
-	struct aworker_cs7 *cs7;
 	struct osmo_sccp_user *scu;
-	struct llist_head conns;	/*!< struct aworker_wconn (split links only): what a detach must release */
+	struct llist_head conns;	/*!< struct aworker_wconn: what a detach must release */
 };
 
-/* Split links (S2-6): an SCCP connection of a user, as far as this worker has seen it go by. */
+/* An SCCP connection of a user, as far as this worker has seen it go by. */
 enum wconn_state {
 	WC_OUT_PEND,	/* our CR executed, no CC yet (CONN_PEND_OUT / WAIT_CONN_CONF) */
 	WC_IN_PEND,	/* the peer's CR delivered to the BSC, not answered yet (CONN_PEND_IN) */
@@ -84,23 +72,17 @@ struct aworker_wconn {
 	enum wconn_state st;
 	bool disconn_requested;		/* WC_OUT_PEND: N-DISCONNECT.req already given */
 	bool watched;			/* detaching: release requested, waiting for its removal */
+	bool wait_cc;			/* detaching: our CR is not confirmed yet; SCOC releases it when the CC comes */
 	struct timespec rel_at;		/* ... since */
 };
 
 static struct {
 	void *ctx;
-	unsigned int idx;
-	char prefix[48];		/*!< of every LOGAW() line, set first thing in aworker_run() */
-	const char *cfg_file;		/*!< legacy config file, or the snapshot's name (diagnostics) */
-	bool snapshot;			/*!< snapshot mode: the configuration is snap_text, not the file */
-	const char *snap_text;
-	size_t snap_len;
-	int own_cs7;			/*!< snapshot mode: the cs7 instance the view declares for this worker */
-	struct aworker_ipc_link *link;	/*!< to the main process / Supervisor (split links: the control link) */
-	/* Split links (aworker_split_links): the data link to the attached BSC, NULL while DETACHED. */
-	struct aworker_ipc_link *data;
+	char prefix[32];		/*!< of every LOGAW() line, set first thing in aworker_run() */
+	struct aworker_ipc_link *link;	/*!< the control link to the Supervisor */
+	struct aworker_ipc_link *data;	/*!< the data link to the attached BSC, NULL while DETACHED */
 	uint32_t session_id;		/*!< the session attached to (valid while data != NULL) */
-	/* DETACHING (S2-6, SUP 10.1): the release window of detach_session is running. */
+	/* DETACHING: the release window of detach_session is running. */
 	bool detaching;
 	uint32_t detach_session;
 	uint8_t detach_cause;
@@ -109,36 +91,27 @@ static struct {
 	struct osmo_timer_list win_timer;
 	struct osmo_timer_list poll_timer;
 	uint64_t boot_nonce;		/*!< the Supervisor's, from its HELLO on the control link */
-	struct llist_head cs7s;		/*!< struct aworker_cs7 */
+	/* The cs7 instance this worker owns, with its SCCP instance */
+	struct osmo_ss7_instance *ss7;
+	uint32_t cs7_id;
+	enum osmo_ss7_asp_protocol proto;
+	struct osmo_sccp_instance *sccp;
 	struct llist_head users;	/*!< struct aworker_wuser */
 	int exit_code;
 	bool link_down;
-	/*! CS7_INFO, encoded once the cs7 instances are up and sent as soon as the handshake completes. */
+	/*! CS7_INFO, encoded once the cs7 instance is up and sent as soon as the handshake completes. */
 	struct msgb *cs7_info;
 } g_w;
 
-bool aworker_split_links;
-
-/* "aworker <idx>: ", or with a known incarnation (bsc-aworker, B5) "aworker <idx> inc <n>: ". */
+/* "aworker inc <incarnation>: " */
 #define LOGAW(lvl, fmt, args...) LOGP(aworker_log_cat, lvl, "%s" fmt, g_w.prefix, ## args)
 #define LOGWU(wu, lvl, fmt, args...) \
-	LOGP(aworker_log_cat, lvl, "aworker %u user '%s' (cs7 %u ssn %u, ref %u): " fmt, g_w.idx, (wu)->name, \
+	LOGP(aworker_log_cat, lvl, "%suser '%s' (cs7 %u ssn %u, ref %u): " fmt, g_w.prefix, (wu)->name, \
 	     (wu)->cs7_id, (wu)->ssn, (wu)->user_ref, ## args)
 
 /***********************************************************************
  * Helpers
  ***********************************************************************/
-
-static struct aworker_cs7 *cs7_by_id(uint32_t cs7_id)
-{
-	struct aworker_cs7 *c;
-
-	llist_for_each_entry(c, &g_w.cs7s, entry) {
-		if (c->cs7_id == cs7_id)
-			return c;
-	}
-	return NULL;
-}
 
 static struct aworker_wuser *user_by_ref(uint32_t user_ref)
 {
@@ -151,19 +124,19 @@ static struct aworker_wuser *user_by_ref(uint32_t user_ref)
 	return NULL;
 }
 
-static struct aworker_wuser *user_by_cs7_ssn(uint32_t cs7_id, uint16_t ssn)
+static struct aworker_wuser *user_by_ssn(uint16_t ssn)
 {
 	struct aworker_wuser *wu;
 
 	llist_for_each_entry(wu, &g_w.users, entry) {
-		if (wu->cs7_id == cs7_id && wu->ssn == ssn)
+		if (wu->ssn == ssn)
 			return wu;
 	}
 	return NULL;
 }
 
 /***********************************************************************
- * Split links: SCCP connections a detach must release (S2-6)
+ * The SCCP connections a detach must release
  ***********************************************************************/
 
 static unsigned int ms_since_ts(const struct timespec *t0)
@@ -184,10 +157,32 @@ static struct aworker_wconn *wconn_find(struct aworker_wuser *wu, uint32_t conn_
 	return NULL;
 }
 
+static void wconn_del(struct aworker_wconn *c)
+{
+	llist_del(&c->entry);
+	talloc_free(c);
+}
+
+/* Forget the released connections that are gone. SCOC reports the end of a release we requested to nobody (RLC in
+ * DISCONN_PEND, or CREF / a timeout in WAIT_CONN_CONF: no N-DISCONNECT.ind), so nothing else would ever remove them. */
+static void wconns_purge(struct aworker_wuser *wu)
+{
+	struct aworker_wconn *c, *c2;
+
+	llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
+		if ((c->st == WC_RELEASING || c->disconn_requested)
+		    && !osmo_sccp_conn_id_exists(g_w.sccp, c->conn_id))
+			wconn_del(c);
+	}
+}
+
 static struct aworker_wconn *wconn_set(struct aworker_wuser *wu, uint32_t conn_id, enum wconn_state st)
 {
-	struct aworker_wconn *c = wconn_find(wu, conn_id);
+	struct aworker_wconn *c;
 
+	if (st == WC_OUT_PEND || st == WC_IN_PEND)
+		wconns_purge(wu);	/* a new connection: so the list is bounded by the connections that exist */
+	c = wconn_find(wu, conn_id);
 	if (!c) {
 		c = talloc_zero(wu, struct aworker_wconn);
 		if (!c)
@@ -196,13 +191,8 @@ static struct aworker_wconn *wconn_set(struct aworker_wuser *wu, uint32_t conn_i
 		llist_add_tail(&c->entry, &wu->conns);
 	}
 	c->st = st;
+	c->disconn_requested = false;
 	return c;
-}
-
-static void wconn_del(struct aworker_wconn *c)
-{
-	llist_del(&c->entry);
-	talloc_free(c);
 }
 
 /* An executed TX_CONN_REQ / TX_CONN_RESP / TX_DISCONN (the helper returned >= 0). */
@@ -254,40 +244,29 @@ static void track_up(struct aworker_wuser *wu, const struct osmo_scu_prim *prim)
 	}
 }
 
-/* The link SCCP-user traffic uses: the data link (split links; NULL while detached), or the one link (legacy). */
-static struct aworker_ipc_link *user_link(void)
-{
-	return aworker_split_links ? g_w.data : g_w.link;
-}
-
-/* Send one encoded SCCP-user record; a send failure takes its link down (legacy: and with it the worker; split: that
- * detaches). Without a data link (detached) the record is dropped. */
+/* Send one encoded record to the BSC. A failure takes the data link down, which detaches. While detached the record is
+ * dropped. */
 static void link_send(struct msgb *rec, const char *what)
 {
-	struct aworker_ipc_link *l = user_link();
-	uint32_t seq = 0;
 	int rc;
 
-	if (!l) {
+	if (!g_w.data) {
 		LOGAW(LOGL_NOTICE, "not attached to a BSC: dropping %s\n", what);
 		msgb_free(rec);
 		return;
 	}
-	rc = aworker_ipc_link_send(l, rec, &seq);
+	rc = aworker_ipc_link_send(g_w.data, rec, NULL);
 	if (rc < 0)
-		LOGAW(LOGL_ERROR, "cannot send %s to the %s: %s\n", what, aworker_split_links ? "BSC" : "main process",
-		      strerror(-rc));
+		LOGAW(LOGL_ERROR, "cannot send %s to the BSC: %s\n", what, strerror(-rc));
 }
 
-/* Send a control record (CS7_INFO, STATE, GOODBYE) on the link to the main process / Supervisor. */
+/* Send a control record (CS7_INFO, STATE, GOODBYE) to the Supervisor. */
 static void ctrl_send(struct msgb *rec, const char *what)
 {
-	uint32_t seq = 0;
-	int rc;
+	int rc = aworker_ipc_link_send(g_w.link, rec, NULL);
 
-	rc = aworker_ipc_link_send(g_w.link, rec, &seq);
 	if (rc < 0)
-		LOGAW(LOGL_ERROR, "cannot send %s to the main process: %s\n", what, strerror(-rc));
+		LOGAW(LOGL_ERROR, "cannot send %s to the Supervisor: %s\n", what, strerror(-rc));
 }
 
 static void tx_failed(const struct aworker_wuser *wu, uint32_t ref_seq, uint8_t ref_type, uint8_t disposition,
@@ -333,7 +312,7 @@ static void tx_executed(const struct aworker_wuser *wu, const struct aworker_ipc
 	if (lib_rc >= 0)
 		return;
 	if (m->type != AWORKER_IPC_MT_TX_UNITDATA)
-		post_conn = osmo_sccp_conn_id_exists(wu->cs7->sccp, conn_id) ? AWORKER_IPC_POST_CONN_PRESENT
+		post_conn = osmo_sccp_conn_id_exists(g_w.sccp, conn_id) ? AWORKER_IPC_POST_CONN_PRESENT
 									    : AWORKER_IPC_POST_CONN_ABSENT;
 	LOGWU(wu, LOGL_ERROR, "%s (seq %u, conn_id %u) failed in libosmo-sigtran: rc %d."
 	      " Whether anything reached the network is unknown; it is NOT retried here.\n",
@@ -343,8 +322,8 @@ static void tx_executed(const struct aworker_wuser *wu, const struct aworker_ipc
 }
 
 /* A msgb holding exactly the DATA of a received record, for the osmo_sccp_tx_*_msg() helpers. On allocation
- * failure the link is closed (and the worker exits), as everywhere else in this IPC: there is no protocol code
- * for "out of memory", and silently reporting a different reason would misinform the main process. */
+ * failure the link is closed (and the worker detaches), as everywhere else in this IPC: there is no protocol code
+ * for "out of memory", and silently reporting a different reason would misinform the BSC. */
 static struct msgb *data_to_msgb(const struct aworker_ipc_data *d)
 {
 	struct msgb *msg = msgb_alloc_c(g_w.ctx, OSMO_MAX(d->len, 1), "aworker-ipc tx data");
@@ -352,7 +331,7 @@ static struct msgb *data_to_msgb(const struct aworker_ipc_data *d)
 	if (!msg) {
 		LOGAW(LOGL_FATAL, "cannot allocate a %u octet msgb for a transmit request; closing link\n",
 		      d->len);
-		aworker_ipc_link_close(user_link());
+		aworker_ipc_link_close(g_w.data);
 		return NULL;
 	}
 	if (d->len)
@@ -361,10 +340,10 @@ static struct msgb *data_to_msgb(const struct aworker_ipc_data *d)
 }
 
 /***********************************************************************
- * SCCP -> main process
+ * SCCP -> BSC
  ***********************************************************************/
 
-/* osmo_prim_cb of every SCCP user this worker binds: forward the primitive to the main process. */
+/* osmo_prim_cb of every SCCP user this worker binds: forward the primitive to the BSC. */
 static int worker_sap_up(struct osmo_prim_hdr *oph, void *_scu)
 {
 	struct osmo_sccp_user *scu = _scu;
@@ -377,7 +356,7 @@ static int worker_sap_up(struct osmo_prim_hdr *oph, void *_scu)
 
 	OSMO_ASSERT(wu);
 
-	/* DETACHING (S2-6, SUP 10.1 step 1): nothing reaches a BSC any more. A new connection is refused at once, a
+	/* DETACHING: nothing reaches a BSC any more. A new connection is refused at once, a
 	 * connectionless indication is dropped and counted; the others only update what the release is waiting for. */
 	if (g_w.detaching) {
 		switch (OSMO_PRIM_HDR(oph)) {
@@ -400,8 +379,7 @@ static int worker_sap_up(struct osmo_prim_hdr *oph, void *_scu)
 		msgb_free(oph->msg);
 		return 0;
 	}
-	if (aworker_split_links)
-		track_up(wu, prim);
+	track_up(wu, prim);
 
 	/* N-STATE.ind and N-PCSTATE.ind carry no user data in this protocol (and osmo-bsc reads none). */
 	if (oph->primitive != OSMO_SCU_PRIM_N_STATE && oph->primitive != OSMO_SCU_PRIM_N_PCSTATE
@@ -426,32 +404,30 @@ static int worker_sap_up(struct osmo_prim_hdr *oph, void *_scu)
 }
 
 /***********************************************************************
- * main process -> SCCP
+ * BSC -> SCCP
  ***********************************************************************/
 
 static void handle_user_bind(const struct aworker_ipc_msg *m)
 {
 	const struct aworker_ipc_user_bind *b = &m->u.user_bind;
 	struct aworker_wuser *wu;
-	struct aworker_cs7 *cs7;
 	struct msgb *rec;
 	uint16_t result;
 	int rc;
 
 	if (user_by_ref(m->user_ref)) {
 		LOGAW(LOGL_ERROR, "USER_BIND with user_ref %u already in use; closing link\n", m->user_ref);
-		aworker_ipc_link_close(user_link());
+		aworker_ipc_link_close(g_w.data);
 		return;
 	}
 
-	cs7 = cs7_by_id(b->cs7_id);
-	if (!cs7) {
+	if (b->cs7_id != g_w.cs7_id) {
 		LOGAW(LOGL_ERROR, "USER_BIND '%s' for cs7 instance %u, which this worker does not own\n",
 		      b->name, b->cs7_id);
 		result = AWORKER_IPC_BIND_NO_SUCH_CS7;
 		goto reply;
 	}
-	if (user_by_cs7_ssn(b->cs7_id, b->ssn)) {
+	if (user_by_ssn(b->ssn)) {
 		LOGAW(LOGL_ERROR, "USER_BIND '%s': cs7 instance %u SSN %u is already bound\n", b->name,
 		      b->cs7_id, b->ssn);
 		result = AWORKER_IPC_BIND_ALREADY_BOUND;
@@ -467,10 +443,9 @@ static void handle_user_bind(const struct aworker_ipc_msg *m)
 	wu->cs7_id = b->cs7_id;
 	wu->ssn = b->ssn;
 	OSMO_STRLCPY_ARRAY(wu->name, b->name);
-	wu->cs7 = cs7;
 	INIT_LLIST_HEAD(&wu->conns);
 
-	wu->scu = osmo_sccp_user_bind(cs7->sccp, wu->name, worker_sap_up, wu->ssn);
+	wu->scu = osmo_sccp_user_bind(g_w.sccp, wu->name, worker_sap_up, wu->ssn);
 	if (!wu->scu) {
 		LOGAW(LOGL_ERROR, "USER_BIND '%s': osmo_sccp_user_bind() failed for cs7 instance %u SSN %u\n",
 		      b->name, b->cs7_id, b->ssn);
@@ -554,8 +529,8 @@ static void handle_tx(const struct aworker_ipc_msg *m)
 		return;
 	}
 
-	/* The transport accepts more user data than the pinned libosmo-sigtran transmit path can encode. The main
-	 * process checks this too; checking again here is what keeps a malformed or oversized request from
+	/* The transport accepts more user data than the pinned libosmo-sigtran transmit path can encode. The BSC
+	 * checks this too; checking again here is what keeps a malformed or oversized request from
 	 * reaching an encoder that would panic, drop the data or emit a wrong length. */
 	if (m->type != AWORKER_IPC_MT_TX_DISCONN
 	    && aworker_ipc_sccp_check_data(m->type, m->data.len) < 0) {
@@ -573,7 +548,7 @@ static void handle_tx(const struct aworker_ipc_msg *m)
 		return;
 
 	case AWORKER_IPC_MT_TX_CONN_REQ:
-		if (osmo_sccp_conn_id_exists(wu->cs7->sccp, conn_id)) {
+		if (osmo_sccp_conn_id_exists(g_w.sccp, conn_id)) {
 			tx_not_executed(wu, m, AWORKER_IPC_TXF_CONN_ID_IN_USE, conn_id);
 			return;
 		}
@@ -583,24 +558,24 @@ static void handle_tx(const struct aworker_ipc_msg *m)
 					       m->u.tx_conn_req.calling_present ? &m->u.tx_conn_req.calling
 										: NULL,
 					       &m->u.tx_conn_req.called, data);
-		if (aworker_split_links && rc >= 0)
+		if (rc >= 0)
 			track_tx(wu, m->type, conn_id);
 		tx_executed(wu, m, rc, conn_id);
 		return;
 
 	case AWORKER_IPC_MT_TX_CONN_RESP:
-		if (!osmo_sccp_conn_id_exists(wu->cs7->sccp, conn_id)) {
+		if (!osmo_sccp_conn_id_exists(g_w.sccp, conn_id)) {
 			tx_not_executed(wu, m, AWORKER_IPC_TXF_CONN_UNKNOWN, conn_id);
 			return;
 		}
 		rc = osmo_sccp_tx_conn_resp(wu->scu, conn_id, &m->u.tx_conn_resp.resp, m->data.buf, m->data.len);
-		if (aworker_split_links && rc >= 0)
+		if (rc >= 0)
 			track_tx(wu, m->type, conn_id);
 		tx_executed(wu, m, rc, conn_id);
 		return;
 
 	case AWORKER_IPC_MT_TX_DATA:
-		if (!osmo_sccp_conn_id_exists(wu->cs7->sccp, conn_id)) {
+		if (!osmo_sccp_conn_id_exists(g_w.sccp, conn_id)) {
 			tx_not_executed(wu, m, AWORKER_IPC_TXF_CONN_UNKNOWN, conn_id);
 			return;
 		}
@@ -611,14 +586,14 @@ static void handle_tx(const struct aworker_ipc_msg *m)
 		return;
 
 	case AWORKER_IPC_MT_TX_DISCONN:
-		if (!osmo_sccp_conn_id_exists(wu->cs7->sccp, conn_id)) {
+		if (!osmo_sccp_conn_id_exists(g_w.sccp, conn_id)) {
 			tx_not_executed(wu, m, AWORKER_IPC_TXF_CONN_UNKNOWN, conn_id);
 			return;
 		}
 		rc = osmo_sccp_tx_disconn(wu->scu, conn_id,
 					  m->u.tx_disconn.resp_present ? &m->u.tx_disconn.resp : NULL,
 					  m->u.tx_disconn.cause);
-		if (aworker_split_links && rc >= 0)
+		if (rc >= 0)
 			track_tx(wu, m->type, conn_id);
 		tx_executed(wu, m, rc, conn_id);
 		return;
@@ -638,13 +613,12 @@ static void handle_detach(const struct aworker_ipc_msg *m);
 
 static void w_ready_cb(struct aworker_ipc_link *link, const struct aworker_ipc_hello *peer)
 {
-	LOGAW(LOGL_INFO, "IPC handshake with the main process complete (pid %u, ident '%s')\n", peer->pid,
+	LOGAW(LOGL_INFO, "IPC handshake with the Supervisor complete (pid %u, ident '%s')\n", peer->pid,
 	      peer->ident);
 	g_w.boot_nonce = peer->id.boot_nonce;
 	send_cs7_info();
 }
 
-/* SCCP-user records: on the one link (legacy) or on the data link (split). */
 static bool user_rx(const struct aworker_ipc_msg *m)
 {
 	switch (m->type) {
@@ -668,38 +642,28 @@ static bool user_rx(const struct aworker_ipc_msg *m)
 
 static void w_rx_cb(struct aworker_ipc_link *link, const struct aworker_ipc_msg *m)
 {
-	/* Split links: the control link carries no SCCP-user records (its class set refuses them already). */
-	if (!aworker_split_links && user_rx(m))
-		return;
 	switch (m->type) {
 	case AWORKER_IPC_MT_ATTACH:
-		if (aworker_split_links) {
-			handle_attach(link, m);
-			return;
-		}
-		break;
+		handle_attach(link, m);
+		return;
 	case AWORKER_IPC_MT_DETACH:
-		if (aworker_split_links) {
-			handle_detach(m);
-			return;
-		}
-		break;
+		handle_detach(m);
+		return;
 	case AWORKER_IPC_MT_GOODBYE:
-		LOGAW(LOGL_NOTICE, "the main process says GOODBYE (reason %u); shutting down\n",
-		      m->u.goodbye_reason);
+		LOGAW(LOGL_NOTICE, "the Supervisor says GOODBYE (reason %u); shutting down\n", m->u.goodbye_reason);
 		g_w.exit_code = AWORKER_EXIT_OK;
 		aworker_ipc_link_close(link);
 		return;
 	default:
-		break;
+		/* The control link's class set and aworker_ipc_dec() already rejected everything else. */
+		LOGAW(LOGL_ERROR, "unexpected %s from the Supervisor; closing link\n", aworker_ipc_msg_type_name(m->type));
+		aworker_ipc_link_close(link);
+		return;
 	}
-	/* aworker_ipc_dec() already rejected everything a worker may not receive; ATTACH/DETACH are only for split links. */
-	LOGAW(LOGL_ERROR, "unexpected %s from the main process; closing link\n", aworker_ipc_msg_type_name(m->type));
-	aworker_ipc_link_close(link);
 }
 
 /***********************************************************************
- * Split links: attaching to and detaching from a BSC session (S2-5)
+ * Attaching to and detaching from a BSC session
  ***********************************************************************/
 
 static void send_state(uint32_t session_id, uint8_t state, uint8_t cause, uint16_t users_unbound)
@@ -713,15 +677,19 @@ static void send_state(uint32_t session_id, uint8_t state, uint8_t cause, uint16
 	ctrl_send(rec, "STATE");
 }
 
-/* Is the Application Server of this cs7 instance active (can anything be sent at all)? */
-static bool cs7_transport_up(const struct aworker_cs7 *c)
+/* How often a detaching worker looks whether the connections it released are gone. */
+#define DETACH_POLL_US	2000
+
+/* Is the Application Server of the cs7 instance active (can anything be sent at all)? */
+static bool cs7_transport_up(void)
 {
-	struct osmo_ss7_as *as = osmo_ss7_as_find_by_proto(c->ss7, c->proto);
+	struct osmo_ss7_as *as = osmo_ss7_as_find_by_proto(g_w.ss7, g_w.proto);
 	return as && osmo_ss7_as_active(as);
 }
 
-/* The end of the window (SUP 10.1 steps 4 and 5): what is still watched is unconfirmed; unbind every SCCP user
- * (libosmo-sigtran frees what remains, silently); DETACHED, with the report. */
+/* The end of the detach (every release confirmed, or the window over): what is
+ * still watched is unconfirmed; unbind every SCCP user (libosmo-sigtran frees what remains, silently); DETACHED, with
+ * the report. */
 static void detach_finish(void)
 {
 	struct aworker_wuser *wu, *wu2;
@@ -734,7 +702,7 @@ static void detach_finish(void)
 		llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
 			if (!c->watched)
 				continue;
-			if (osmo_sccp_conn_id_exists(wu->cs7->sccp, c->conn_id)) {
+			if (osmo_sccp_conn_id_exists(g_w.sccp, c->conn_id)) {
 				g_w.rep.unconfirmed++;
 				LOGWU(wu, LOGL_NOTICE, "detach: connection %u not released within %u ms\n", c->conn_id,
 				      g_w.rep.window_ms);
@@ -762,7 +730,8 @@ static void detach_finish(void)
 	}
 }
 
-/* During the window: a watched connection that is gone was released by the peer (its RLC, or its own RLSD). */
+/* During the window: a watched connection that is gone was released by the peer (its RLC, or its own RLSD). \returns
+ * whether there is still one to wait for. */
 static bool detach_poll(void)
 {
 	struct aworker_wuser *wu;
@@ -771,10 +740,14 @@ static bool detach_poll(void)
 
 	llist_for_each_entry(wu, &g_w.users, entry) {
 		llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
-			if (!c->watched)
+			if (!c->watched && !c->wait_cc)
 				continue;
-			if (osmo_sccp_conn_id_exists(wu->cs7->sccp, c->conn_id)) {
+			if (osmo_sccp_conn_id_exists(g_w.sccp, c->conn_id)) {
 				any = true;
+				continue;
+			}
+			if (c->wait_cc) {
+				wconn_del(c);	/* counted already (pending_conn_conf) */
 				continue;
 			}
 			g_w.rep.confirmed++;
@@ -788,8 +761,12 @@ static bool detach_poll(void)
 
 static void poll_timer_cb(void *data)
 {
-	if (g_w.detaching && detach_poll())
-		osmo_timer_schedule(&g_w.poll_timer, 0, 2000);
+	if (!g_w.detaching)
+		return;
+	if (detach_poll())
+		osmo_timer_schedule(&g_w.poll_timer, 0, DETACH_POLL_US);
+	else
+		detach_finish();	/* nothing left to wait for: no need to sit out the window */
 }
 
 static void win_timer_cb(void *data)
@@ -800,11 +777,12 @@ static void win_timer_cb(void *data)
 	detach_finish();
 }
 
-/* DETACHING (S2-6, SUP 10.1): stop accepting, request the release of every SCCP connection that still exists, wait
- * for the window, then unbind and report. SS7, ASP/AS and SCTP are never touched. */
+/* DETACHING: stop accepting, request the release of every SCCP connection that still exists, wait
+ * until all of them are gone, at most for the window, then unbind and report. SS7, ASP/AS and SCTP are never touched.
+ * Until the unbind the SSN looks available to the MSC (SST answered SSA) and no new BSC is admitted: it is not put off
+ * any longer than there is a release to wait for. */
 static void detach(uint8_t cause)
 {
-	const struct aworker_pool_cfg *cfg = aworker_pool_cfg();
 	struct aworker_wuser *wu;
 	struct aworker_wconn *c, *c2;
 	unsigned int watched = 0;
@@ -820,24 +798,23 @@ static void detach(uint8_t cause)
 	g_w.session_id = 0;
 	g_w.detach_cause = cause;
 	memset(&g_w.rep, 0, sizeof(g_w.rep));
-	/* D-S9: 'detach-release-timeout-ms', default AWORKER_DETACH_RELEASE_TIMEOUT_DEFAULT_MS. */
-	g_w.rep.window_ms = cfg->detach_release_timeout_ms;
+	g_w.rep.window_ms = aworker_cfg()->detach_release_timeout_ms;
 	osmo_clock_gettime(CLOCK_MONOTONIC, &g_w.detach_t0);
 
 	llist_for_each_entry(wu, &g_w.users, entry) {
 		llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
-			if (!osmo_sccp_conn_id_exists(wu->cs7->sccp, c->conn_id)) {
+			if (!osmo_sccp_conn_id_exists(g_w.sccp, c->conn_id)) {
 				wconn_del(c);	/* ended already */
 				continue;
 			}
-			if (!cs7_transport_up(wu->cs7)) {
+			if (!cs7_transport_up()) {
 				g_w.rep.not_issued_transport_down++;
 				wconn_del(c);
 				continue;
 			}
 			switch (c->st) {
 			case WC_RELEASING:
-				/* A release is in progress (DISCONN_PEND): no second RLSD (case D1). */
+				/* A release is in progress (DISCONN_PEND): no second RLSD. */
 				c->watched = true;
 				osmo_clock_gettime(CLOCK_MONOTONIC, &c->rel_at);
 				watched++;
@@ -858,11 +835,14 @@ static void detach(uint8_t cause)
 			case WC_OUT_PEND:
 				/* Our CR is not confirmed yet: SCOC sends no RLSD now (CONN_PEND_OUT -> WAIT_CONN_CONF). */
 				rc = c->disconn_requested ? 0 : osmo_sccp_tx_disconn(wu->scu, c->conn_id, NULL, 0);
-				if (rc < 0)
+				if (rc < 0) {
 					g_w.rep.not_issued++;
-				else
-					g_w.rep.pending_conn_conf++;
-				wconn_del(c);
+					wconn_del(c);
+					continue;
+				}
+				g_w.rep.pending_conn_conf++;
+				/* Kept: should the CC come within the window, SCOC answers it with the RLSD. */
+				c->wait_cc = true;
 				continue;
 			case WC_IN_PEND:
 				/* The peer's CR not answered: refused (CREF). */
@@ -878,9 +858,8 @@ static void detach(uint8_t cause)
 	}
 	LOGAW(LOGL_NOTICE, "detaching from session %u (%s): %u release(s) requested or in progress, window %u ms\n",
 	      g_w.detach_session, aworker_ipc_state_cause_name(cause), watched, g_w.rep.window_ms);
-	if (watched)
-		osmo_timer_schedule(&g_w.poll_timer, 0, 2000);
-	/* Unbind exactly at the window's end (E1), also when everything was confirmed earlier. */
+	/* From the event loop, never from here: this may run within a call-back of the very user to be unbound. */
+	osmo_timer_schedule(&g_w.poll_timer, 0, watched ? DETACH_POLL_US : 0);
 	osmo_timer_schedule(&g_w.win_timer, g_w.rep.window_ms / 1000, (g_w.rep.window_ms % 1000) * 1000);
 }
 
@@ -920,7 +899,6 @@ static void handle_attach(struct aworker_ipc_link *link, const struct aworker_ip
 {
 	struct aworker_ipc_link_cfg cfg = {
 		.role = AWORKER_IPC_ROLE_WORKER,
-		.worker_idx = (uint16_t)g_w.idx,
 		.pid = (uint32_t)getpid(),
 		.ident = aworker_program_name,
 		.log_cat = aworker_log_cat,
@@ -951,7 +929,6 @@ static void handle_attach(struct aworker_ipc_link *link, const struct aworker_ip
 		return;
 	}
 	fd = aworker_ipc_link_take_fd(link);
-	cfg.pid = (uint32_t)getpid();
 	rc = aworker_ipc_link_alloc(&g_w.data, g_w.ctx, fd, &cfg, &d_link_ops, NULL);
 	if (rc < 0) {
 		/* aworker_ipc_link_alloc() leaves the descriptor to us on failure. */
@@ -1019,160 +996,69 @@ static void w_signal_handler(int sig)
 	}
 }
 
-/* The cs7 instances this worker owns are exactly those for which its own config file defines an asp, as or
- * listen node: reading those is what created the ASPs and opened the SCTP associations in this process. The
- * public libosmo-sigtran API cannot enumerate ASPs, and the usual osmo-bsc configuration defines only an 'asp'
- * and lets osmo_sccp_simple_client_on_ss7_id() create the AS, so the list and the protocol are taken from the
- * file (see aworker_cfg_scan.h) and then checked against what the VTY parser actually created. */
-static int cs7_collect(void)
-{
-	struct aworker_cfg_scan scan;
-	unsigned int i, count = 0;
-	int rc;
-
-	/* What was parsed: the snapshot's buffer itself, or (legacy) the file. */
-	rc = g_w.snapshot ? aworker_cfg_scan_buf(g_w.snap_text, g_w.snap_len, &scan) : aworker_cfg_scan(g_w.cfg_file, &scan);
-	if (rc < 0) {
-		LOGAW(LOGL_FATAL, "cannot read the worker config file '%s': %s\n", g_w.cfg_file, strerror(-rc));
-		return rc;
-	}
-	/* The view of the inline form includes the 'a-worker-pool' section (D-6); a legacy config file must not. */
-	if (scan.num_workers && !g_w.snapshot) {
-		LOGAW(LOGL_FATAL, "the worker config file '%s' has an 'a-worker-pool' section. A worker must not"
-		      " start workers of its own; that section belongs in the main configuration file.\n",
-		      g_w.cfg_file);
-		return -EINVAL;
-	}
-
-	for (i = 0; i < scan.num_cs7; i++) {
-		const struct aworker_cfg_scan_cs7 *sc = &scan.cs7[i];
-		struct osmo_ss7_instance *inst;
-		struct aworker_cs7 *c;
-
-		if (!sc->num_asp && !sc->num_as && !sc->num_listen)
-			continue;	/* configuration only (point code, address book): nothing to own */
-
-		if (sc->proto_conflict) {
-			LOGAW(LOGL_FATAL, "cs7 instance %u (line %u) names more than one ASP protocol. One cs7"
-			      " instance of the A interface must use exactly one protocol.\n", sc->id, sc->lineno);
-			return -EINVAL;
-		}
-		if (sc->asp_proto == OSMO_SS7_ASP_PROT_NONE) {
-			LOGAW(LOGL_FATAL, "cannot tell which protocol cs7 instance %u uses: its '%s' node on"
-			      " line %u names none.\n", sc->id, sc->node, sc->node_lineno);
-			return -EINVAL;
-		}
-
-		/* SUA transmit is not usable in the pinned libosmo-sigtran (2.3.0): xua_as_encode_msg() in
-		 * src/xua_as_fsm.c only encodes M3UA and IPA and calls OSMO_ASSERT(0) for an SUA Application
-		 * Server, so the first message sent towards an SUA peer aborts the process. Refuse the
-		 * configuration instead of claiming support for it. */
-		if (sc->asp_proto == OSMO_SS7_ASP_PROT_SUA) {
-			LOGAW(LOGL_FATAL, "cs7 instance %u is configured for SUA, which the installed"
-			      " libosmo-sigtran cannot transmit (xua_as_encode_msg() asserts for an SUA"
-			      " Application Server). Use M3UA, or IPA for SCCPlite.\n", sc->id);
-			return -ENOTSUP;
-		}
-
-		inst = osmo_ss7_instance_find(sc->id);
-		if (!inst) {
-			LOGAW(LOGL_FATAL, "cs7 instance %u was not created while reading '%s'\n", sc->id,
-			      g_w.cfg_file);
-			return -EINVAL;
-		}
-		if (count >= AWORKER_IPC_MAX_CS7) {
-			LOGAW(LOGL_FATAL, "more than %u cs7 instances in '%s'; split them over more workers\n",
-			      AWORKER_IPC_MAX_CS7, g_w.cfg_file);
-			return -E2BIG;
-		}
-
-		c = talloc_zero(g_w.ctx, struct aworker_cs7);
-		if (!c)
-			return -ENOMEM;
-		c->ss7 = inst;
-		c->cs7_id = sc->id;
-		c->proto = sc->asp_proto;
-		c->num_as = sc->num_as;
-		llist_add_tail(&c->entry, &g_w.cs7s);
-		count++;
-	}
-
-	if (!count) {
-		LOGAW(LOGL_FATAL, "config file '%s' defines no cs7 instance with an asp, as or listen node."
-		      " A worker config file must contain the cs7 instance(s) this worker owns, with their"
-		      " asp / as nodes.\n", g_w.cfg_file);
-		return -EINVAL;
-	}
-	if (g_w.snapshot) {
-		/* What the parse created must be exactly what the view declares for this worker: its one cs7
-		 * instance (D-13 checked the text; this checks the result). */
-		struct aworker_cs7 *c;
-		llist_for_each_entry(c, &g_w.cs7s, entry) {
-			if (count != 1 || (int)c->cs7_id != g_w.own_cs7) {
-				LOGAW(LOGL_FATAL, "%s: the cs7 instances with transport nodes (%u, among them cs7 instance"
-				      " %u) are not exactly the cs7 instance %d declared for this worker\n", g_w.cfg_file,
-				      count, c->cs7_id, g_w.own_cs7);
-				return -EINVAL;
-			}
-		}
-	}
-	return 0;
-}
-
 /* Default point-code of the BSC, identical to the in-process mode (osmo_bsc_sigtran.c). */
 #define BSC_DEFAULT_PC "0.23.3"
 
-static int cs7_setup_sccp(void)
+/* The view was parsed: attach an SCCP instance to what that made of the worker's cs7 instance. c: that instance's section in
+ * the text (the public libosmo-sigtran API cannot enumerate ASPs, so the protocol is taken from there). */
+static int cs7_setup(const struct aworker_cfg_cs7 *c)
 {
-	struct aworker_cs7 *c;
+	char inst_name[32];
 
-	llist_for_each_entry(c, &g_w.cs7s, entry) {
-		enum osmo_ss7_asp_protocol p;
-		char inst_name[32];
+	if (c->proto_conflict || c->proto == OSMO_SS7_ASP_PROT_NONE) {
+		LOGAW(LOGL_FATAL, "cs7 instance %u (line %u) must name exactly one ASP protocol\n", g_w.cs7_id, c->lineno);
+		return -EINVAL;
+	}
+	/* xua_as_encode_msg() of the pinned libosmo-sigtran only encodes M3UA and IPA and calls OSMO_ASSERT(0) for an SUA
+	 * Application Server, so the first message sent towards an SUA peer would abort the process. */
+	if (c->proto == OSMO_SS7_ASP_PROT_SUA) {
+		LOGAW(LOGL_FATAL, "cs7 instance %u is configured for SUA, which the installed libosmo-sigtran cannot transmit."
+		      " Use M3UA.\n", g_w.cs7_id);
+		return -ENOTSUP;
+	}
+	g_w.proto = c->proto;
+	g_w.ss7 = osmo_ss7_instance_find(g_w.cs7_id);
+	if (!g_w.ss7) {
+		LOGAW(LOGL_FATAL, "cs7 instance %u was not created by parsing the configuration snapshot\n", g_w.cs7_id);
+		return -EINVAL;
+	}
 
-		snprintf(inst_name, sizeof(inst_name), "A-%u-%s", c->cs7_id,
-			 osmo_ss7_asp_protocol_name(c->proto));
-		LOGAW(LOGL_NOTICE, "initializing SCCP for A/%s on cs7 instance %u\n",
-		      osmo_ss7_asp_protocol_name(c->proto), c->cs7_id);
-
-		/* The same call the in-process mode makes: it reuses the ASP and AS the config file created
-		 * (which libosmo-sigtran already started while reading it) and attaches an SCCP instance. */
-		c->sccp = osmo_sccp_simple_client_on_ss7_id(g_w.ctx, c->cs7_id, inst_name,
-							    osmo_ss7_pointcode_parse(NULL, BSC_DEFAULT_PC),
-							    c->proto, 0, NULL, 0, NULL);
-		if (!c->sccp) {
-			LOGAW(LOGL_FATAL, "cannot set up SCCP on cs7 instance %u. If the asp node of that"
-			      " instance comes from the config file, it must set both 'role' and"
-			      " 'transport-role'.\n", c->cs7_id);
-			return -EINVAL;
-		}
-		/* Count what libosmo-sigtran really has now: the config file may define the Application
-		 * Server(s), or osmo_sccp_simple_client_on_ss7_id() may just have created one. */
-		c->num_as = 0;
-		for (p = OSMO_SS7_ASP_PROT_SUA; p < _NUM_OSMO_SS7_ASP_PROT; p++) {
-			if (osmo_ss7_as_find_by_proto(c->ss7, p))
-				c->num_as++;
-		}
+	snprintf(inst_name, sizeof(inst_name), "A-%u-%s", g_w.cs7_id, osmo_ss7_asp_protocol_name(g_w.proto));
+	LOGAW(LOGL_NOTICE, "initializing SCCP for A/%s on cs7 instance %u\n", osmo_ss7_asp_protocol_name(g_w.proto),
+	      g_w.cs7_id);
+	/* The same call the in-process mode makes: it reuses the ASP and AS the configuration created (which libosmo-sigtran
+	 * already started while reading it) and attaches an SCCP instance. */
+	g_w.sccp = osmo_sccp_simple_client_on_ss7_id(g_w.ctx, g_w.cs7_id, inst_name,
+						     osmo_ss7_pointcode_parse(NULL, BSC_DEFAULT_PC), g_w.proto,
+						     0, NULL, 0, NULL);
+	if (!g_w.sccp) {
+		LOGAW(LOGL_FATAL, "cannot set up SCCP on cs7 instance %u. Its asp node must set both 'role' and"
+		      " 'transport-role'.\n", g_w.cs7_id);
+		return -EINVAL;
 	}
 	return 0;
 }
 
 /* Encode CS7_INFO. It is sent from w_ready_cb(), i.e. as soon as the IPC handshake completes: the link rejects
- * anything sent before that, and this function can run before the main process' HELLO has arrived. */
+ * anything sent before that, and this function can run before the Supervisor's HELLO has arrived. */
 static int encode_cs7_info(void)
 {
-	struct aworker_ipc_cs7_info info = {};
-	struct aworker_cs7 *c;
+	struct aworker_ipc_cs7_info info = {
+		.count = 1,
+		.e[0] = {
+			.cs7_id = g_w.cs7_id,
+			.primary_pc = osmo_ss7_instance_get_primary_pc(g_w.ss7),
+			.asp_proto = g_w.proto,
+		},
+	};
+	enum osmo_ss7_asp_protocol p;
 	int rc;
 
-	llist_for_each_entry(c, &g_w.cs7s, entry) {
-		struct aworker_ipc_cs7_entry *e = &info.e[info.count++];
-		e->cs7_id = c->cs7_id;
-		e->primary_pc = osmo_ss7_instance_get_primary_pc(c->ss7);
-		e->asp_proto = c->proto;
-		e->num_as = c->num_as > 255 ? 255 : (uint8_t)c->num_as;
+	/* What libosmo-sigtran really has now. */
+	for (p = OSMO_SS7_ASP_PROT_SUA; p < _NUM_OSMO_SS7_ASP_PROT; p++) {
+		if (osmo_ss7_as_find_by_proto(g_w.ss7, p))
+			info.e[0].num_as++;
 	}
-
 	rc = aworker_ipc_enc_cs7_info(g_w.ctx, &g_w.cs7_info, &info);
 	if (rc < 0)
 		LOGAW(LOGL_FATAL, "cannot encode CS7_INFO: %s\n", strerror(-rc));
@@ -1206,7 +1092,7 @@ static void worker_cleanup(void)
 	g_w.cs7_info = NULL;
 	if (g_w.link) {
 		/* Only once the handshake is complete: the link rejects anything sent before that, and there is
-		 * nothing to say goodbye to if the main process never answered. */
+		 * nothing to say goodbye to if the Supervisor never answered. */
 		if (!g_w.link_down && aworker_ipc_link_get_state(g_w.link) == AWORKER_IPC_LINK_READY) {
 			struct msgb *rec;
 			if (aworker_ipc_enc_goodbye(g_w.ctx, &rec, AWORKER_IPC_GOODBYE_SHUTDOWN) == 0)
@@ -1217,23 +1103,20 @@ static void worker_cleanup(void)
 	}
 }
 
-/* Snapshot mode, before anything is parsed: read the snapshot (its descriptor is closed whatever happens), check the
- * view (D-13), and find the cs7 instance it declares for this worker. Exits with AWORKER_EXIT_CONFIG on any refusal. */
-static void snapshot_take(int snapshot_fd, int ipc_fd)
+/* Before anything is parsed: read the snapshot (its descriptor is closed whatever happens) and check the view. Exits with
+ * AWORKER_EXIT_CONFIG on any refusal. \returns the model of the view. */
+static struct aworker_cfg_model *snapshot_take(int snapshot_fd, int ipc_fd, char **text, size_t *len)
 {
 	struct aworker_cfg_problem p[16];
 	struct aworker_cfg_model *m;
-	char why[256], *text;
-	size_t len;
+	char why[256];
 	unsigned int n, i;
-	int rc;
 
-	rc = aworker_snapshot_read(g_w.ctx, snapshot_fd, ipc_fd, &text, &len, why, sizeof(why));
-	if (rc < 0) {
+	if (aworker_snapshot_read(g_w.ctx, snapshot_fd, ipc_fd, text, len, why, sizeof(why)) < 0) {
 		LOGAW(LOGL_FATAL, "configuration snapshot refused: %s\n", why);
 		exit(AWORKER_EXIT_CONFIG);
 	}
-	n = aworker_cfg_check_worker_view(text, len, g_w.idx, p, ARRAY_SIZE(p));
+	n = aworker_cfg_check_worker_view(*text, *len, p, ARRAY_SIZE(p));
 	if (n) {
 		for (i = 0; i < n && i < ARRAY_SIZE(p); i++)
 			LOGAW(LOGL_FATAL, "configuration snapshot refused: line %u: %s\n", p[i].lineno, p[i].msg);
@@ -1242,104 +1125,74 @@ static void snapshot_take(int snapshot_fd, int ipc_fd)
 			      n - (unsigned int)ARRAY_SIZE(p));
 		exit(AWORKER_EXIT_CONFIG);
 	}
-	if (aworker_cfg_model_build_buf(g_w.ctx, g_w.cfg_file, text, len, &m) < 0) {
+	if (aworker_cfg_model_build_buf(g_w.ctx, "configuration snapshot", *text, *len, &m) < 0) {
 		LOGAW(LOGL_FATAL, "configuration snapshot refused: cannot read it\n");
 		exit(AWORKER_EXIT_CONFIG);
 	}
-	/* aworker_cfg_check_worker_view() made sure this worker is declared inline, and only inline. */
-	g_w.own_cs7 = (int)m->decl[g_w.idx].cs7_id;
-	talloc_free(m);
-	g_w.snapshot = true;
-	g_w.snap_text = text;
-	g_w.snap_len = len;
+	return m;
 }
 
-/* Parse the configuration: the snapshot's buffer, or (legacy) the file. */
-static int parse_config(void)
+/* Reading the view is what creates the ASP and opens the SCTP association -- in this process only. */
+static int parse_view(char *text, size_t len)
 {
-	FILE *f;
+	FILE *f = fmemopen(text, len, "r");
 	int rc;
 
-	if (!g_w.snapshot)
-		return vty_read_config_file(g_w.cfg_file, NULL);
-	f = fmemopen((void *)g_w.snap_text, g_w.snap_len, "r");
 	if (!f)
 		return -errno;
 	rc = vty_read_config_filep(f, NULL);
 	fclose(f);
+	if (rc < 0)
+		LOGAW(LOGL_FATAL, "cannot parse the configuration snapshot: %s\n", strerror(-rc));
 	return rc;
 }
 
-void aworker_run(void *ctx, int fd, unsigned int worker_idx, const char *cfg_file, int snapshot_fd)
+void aworker_run(void *ctx, int fd, int snapshot_fd)
 {
 	struct aworker_ipc_link_cfg cfg = {
 		.role = AWORKER_IPC_ROLE_WORKER,
-		.worker_idx = (uint16_t)worker_idx,
+		.pid = (uint32_t)getpid(),
 		.ident = aworker_program_name,
 		.log_cat = aworker_log_cat,
-		/* What this process knows of its identity: its start number, if bsc-aworker's Supervisor passed it. */
 		.id = { .incarnation = aworker_incarnation },
-		/* Split links: the control link only (ATTACH brings a descriptor); legacy: control and data. */
-		.classes = aworker_split_links ? AWORKER_IPC_CLASS_CONTROL : 0,
-		.fd_passing = aworker_split_links,
+		.classes = AWORKER_IPC_CLASS_CONTROL,
+		.fd_passing = true,	/* ATTACH brings a descriptor */
 	};
+	struct aworker_cfg_model *m;
+	size_t len;
+	char *text;
 	int rc;
 
 	g_w.ctx = talloc_named_const(ctx, 0, "aworker");
 	OSMO_ASSERT(g_w.ctx);
-	g_w.idx = worker_idx;
-	if (aworker_incarnation)
-		snprintf(g_w.prefix, sizeof(g_w.prefix), "aworker %u inc %u: ", worker_idx, aworker_incarnation);
-	else
-		snprintf(g_w.prefix, sizeof(g_w.prefix), "aworker %u: ", worker_idx);
-	g_w.cfg_file = cfg_file ? cfg_file : talloc_asprintf(g_w.ctx, "configuration snapshot (fd %d)", snapshot_fd);
-	OSMO_ASSERT(g_w.cfg_file);
-	g_w.own_cs7 = -1;
+	snprintf(g_w.prefix, sizeof(g_w.prefix), "aworker inc %u: ", aworker_incarnation);
 	g_w.exit_code = AWORKER_EXIT_OK;
-	INIT_LLIST_HEAD(&g_w.cs7s);
 	INIT_LLIST_HEAD(&g_w.users);
 	osmo_timer_setup(&g_w.win_timer, win_timer_cb, NULL);
 	osmo_timer_setup(&g_w.poll_timer, poll_timer_cb, NULL);
-	cfg.pid = (uint32_t)getpid();
 
 	/* aworker_ipc_link_alloc() refuses to run unless SIGPIPE is ignored. */
 	osmo_init_ignore_signals();
 	signal(SIGINT, w_signal_handler);
 	signal(SIGTERM, w_signal_handler);
 
-	if (cfg_file)
-		LOGAW(LOGL_NOTICE, "A-worker starting: pid %ld, IPC fd %d, config file '%s'\n", (long)getpid(), fd,
-		      cfg_file);
-	else
-		LOGAW(LOGL_NOTICE, "A-worker starting: pid %ld, IPC fd %d, configuration snapshot on fd %d\n",
-		      (long)getpid(), fd, snapshot_fd);
-	/* Snapshot mode: read it (and close its descriptor) and check it first, before anything else is done. */
-	if (!cfg_file)
-		snapshot_take(snapshot_fd, fd);
+	LOGAW(LOGL_NOTICE, "A-worker starting: pid %ld, IPC fd %d, configuration snapshot on fd %d\n", (long)getpid(), fd,
+	      snapshot_fd);
+	m = snapshot_take(snapshot_fd, fd, &text, &len);
+	g_w.cs7_id = m->own_cs7;	/* there is one: the view was checked */
 
 	rc = aworker_ipc_link_alloc(&g_w.link, g_w.ctx, fd, &cfg, &w_link_ops, NULL);
 	if (rc < 0) {
 		LOGAW(LOGL_FATAL, "cannot set up the IPC link on fd %d: %s\n", fd, strerror(-rc));
 		exit(AWORKER_EXIT_LINK);
 	}
-
-	/* Reading this file is what creates the ASPs and opens the SCTP associations -- in this process only. */
-	rc = parse_config();
-	if (rc < 0) {
-		LOGAW(LOGL_FATAL, "cannot parse the worker config file '%s': %s\n", g_w.cfg_file, strerror(-rc));
+	if (parse_view(text, len) < 0 || cs7_setup(&m->cs7[g_w.cs7_id]) < 0 || encode_cs7_info() < 0) {
 		worker_cleanup();
 		exit(AWORKER_EXIT_CONFIG);
 	}
-
-	if (cs7_collect() < 0 || cs7_setup_sccp() < 0) {
-		worker_cleanup();
-		exit(AWORKER_EXIT_CONFIG);
-	}
-	if (encode_cs7_info() < 0) {
-		worker_cleanup();
-		exit(AWORKER_EXIT_CONFIG);
-	}
-	/* If the handshake already completed while the config file was read, send it now. */
+	talloc_free(m);
+	talloc_free(text);
+	/* If the handshake already completed while the view was read, send it now. */
 	if (aworker_ipc_link_get_state(g_w.link) == AWORKER_IPC_LINK_READY)
 		send_cs7_info();
 

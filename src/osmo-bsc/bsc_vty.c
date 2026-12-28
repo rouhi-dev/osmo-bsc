@@ -3266,8 +3266,8 @@ DEFUN(show_mscs,
 {
 	struct bsc_msc_data *msc;
 	llist_for_each_entry(msc, &bsc_gsmnet->mscs, entry) {
-		/* Take the cs7 instance from the configuration: with an A-worker pool the SCCP instance of this
-		 * cs7 instance lives in a worker process, not here. */
+		/* Take the cs7 instance from the configuration: with an A-worker the SCCP instance of this
+		 * cs7 instance lives in the worker process, not here. */
 		const struct osmo_ss7_instance *ss7 = osmo_ss7_instance_find(msc->a.cs7_instance);
 		vty_out(vty, "MSC %d: %s <-> ",
 			msc->a.cs7_instance,

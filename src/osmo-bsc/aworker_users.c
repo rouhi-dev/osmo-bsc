@@ -1,4 +1,4 @@
-/* A-worker pool: the osmo-bsc SCCP user side (users bound in the workers, the SCCP backend towards them) */
+/* A-worker: the osmo-bsc SCCP user side (users bound in the worker, the SCCP backend towards it) */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -31,51 +31,51 @@
 
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
-#include <osmocom/bsc/aworker_pool.h>
+#include <osmocom/bsc/aworker_cfg.h>
+#include <osmocom/bsc/aworker_client.h>
 #include <osmocom/bsc/aworker_sccp_user.h>
-#include <osmocom/bsc/aworker_pool_internal.h>
 #include <osmocom/bsc/bsc_sccp_backend.h>
 #include <osmocom/bsc/debug.h>
 
-/*! One SCCP User the main process keeps in a worker. */
+/*! One SCCP User osmo-bsc keeps in the worker. */
 struct aworker_user {
-	struct llist_head entry;		/*!< in aworker_pool.users */
-	struct aworker_pool *pool;
+	struct llist_head entry;		/*!< in g_users */
 	uint32_t cs7_id;
 	uint16_t ssn;
 	char name[AWORKER_IPC_MAX_USER_NAME + 1];
 	const struct aworker_sccp_user_ops *ops;
 	struct bsc_sccp_user *user;		/*!< the generic user; owns nothing of this struct */
 
-	/*! Worker this user is currently bound in, and the user_ref valid in it. Both are reset whenever the
-	 * worker is lost, and a fresh user_ref is drawn on the next bind, so that no record of a previous worker
-	 * (or of a previous bind) can ever be attributed to this user. */
-	struct aworker *worker;
+	/*! A fresh one for every bind, so that no record of a previous worker (or of a previous bind) can ever be
+	 * attributed to this user. */
 	uint32_t user_ref;
 	bool bind_sent;
 	bool bound;
 };
 
+static LLIST_HEAD(g_users);
+static uint32_t g_next_user_ref = 1;
+
 #define LOGU(au, lvl, fmt, args...) \
 	LOGP(DAWORKER, lvl, "aworker user '%s' (cs7 %u ssn %u): " fmt, (au)->name, (au)->cs7_id, (au)->ssn, ## args)
 
-/* A user of this worker by the user_ref we assigned to it. Only refs of the current bind match. */
-static struct aworker_user *user_by_ref(struct aworker *w, uint32_t user_ref)
+/* Only refs of the current bind match. */
+static struct aworker_user *user_by_ref(uint32_t user_ref)
 {
 	struct aworker_user *au;
 
-	llist_for_each_entry(au, &w->pool->users, entry) {
-		if (au->worker == w && au->bind_sent && au->user_ref == user_ref)
+	llist_for_each_entry(au, &g_users, entry) {
+		if (au->bind_sent && au->user_ref == user_ref)
 			return au;
 	}
 	return NULL;
 }
 
-static struct aworker_user *user_by_cs7_ssn(struct aworker_pool *pool, uint32_t cs7_id, uint16_t ssn)
+static struct aworker_user *user_by_cs7_ssn(uint32_t cs7_id, uint16_t ssn)
 {
 	struct aworker_user *au;
 
-	llist_for_each_entry(au, &pool->users, entry) {
+	llist_for_each_entry(au, &g_users, entry) {
 		if (au->cs7_id == cs7_id && au->ssn == ssn)
 			return au;
 	}
@@ -86,83 +86,43 @@ static struct aworker_user *user_by_cs7_ssn(struct aworker_pool *pool, uint32_t 
  * User state transitions
  ***********************************************************************/
 
-static void user_set_unavailable(struct aworker_user *au)
-{
-	bool was_bound = au->bound;
-
-	au->worker = NULL;
-	au->bind_sent = false;
-	au->bound = false;
-	if (was_bound && au->ops && au->ops->unavailable)
-		au->ops->unavailable(au->user);
-}
-
-/* Queue a USER_BIND for this user in its worker. */
+/* Queue a USER_BIND for this user, if the worker is there. */
 static void user_try_bind(struct aworker_user *au)
 {
-	struct aworker_pool *pool = au->pool;
-	struct aworker *w;
+	struct aworker_ipc_link *link = aworker_client_link();
 	struct msgb *rec;
-	uint32_t seq;
 	int rc;
 
-	if (au->bind_sent || pool->stopping)
-		return;
-	w = worker_by_cs7(pool, au->cs7_id);
-	if (!w)
+	if (au->bind_sent || !link)
 		return;
 
-	/* A fresh user_ref per bind: records of an earlier bind or of a dead worker can never match. */
-	au->user_ref = pool->next_user_ref++;
-	if (!pool->next_user_ref)
-		pool->next_user_ref = 1;
-	au->worker = w;
-
-	rc = aworker_ipc_enc_user_bind(pool->ctx, &rec, au->user_ref, au->cs7_id, au->ssn, au->name);
+	au->user_ref = g_next_user_ref++;
+	if (!g_next_user_ref)
+		g_next_user_ref = 1;
+	rc = aworker_ipc_enc_user_bind(au, &rec, au->user_ref, au->cs7_id, au->ssn, au->name);
 	if (rc < 0) {
 		LOGU(au, LOGL_ERROR, "cannot encode USER_BIND: %s\n", strerror(-rc));
-		au->worker = NULL;
 		return;
 	}
-	rc = aworker_ipc_link_send(w->link, rec, &seq);
+	rc = aworker_ipc_link_send(link, rec, NULL);
 	if (rc < 0) {
-		LOGU(au, LOGL_ERROR, "cannot send USER_BIND to worker %u: %s\n", w->idx, strerror(-rc));
-		au->worker = NULL;
+		LOGU(au, LOGL_ERROR, "cannot send USER_BIND to the worker: %s\n", strerror(-rc));
 		return;
 	}
 	au->bind_sent = true;
-	LOGU(au, LOGL_INFO, "USER_BIND sent to worker %u (user_ref %u, seq %u)\n", w->idx, au->user_ref, seq);
+	LOGU(au, LOGL_INFO, "USER_BIND sent to the worker (user_ref %u)\n", au->user_ref);
 }
 
-static void users_try_bind_all(struct aworker_pool *pool)
+static void handle_bind_result(const struct aworker_ipc_msg *m)
 {
-	struct aworker_user *au;
-
-	llist_for_each_entry(au, &pool->users, entry)
-		user_try_bind(au);
-}
-
-/* Every user that was bound in, or waiting for, this worker loses it. */
-static void users_lose_worker(struct aworker *w)
-{
-	struct aworker_user *au;
-
-	llist_for_each_entry(au, &w->pool->users, entry) {
-		if (au->worker == w)
-			user_set_unavailable(au);
-	}
-}
-
-static void handle_bind_result(struct aworker *w, const struct aworker_ipc_msg *m)
-{
-	struct aworker_user *au = user_by_ref(w, m->user_ref);
+	struct aworker_user *au = user_by_ref(m->user_ref);
 
 	if (!au) {
-		LOGW(w, LOGL_NOTICE, "USER_BIND_RESULT for unknown user_ref %u, ignoring\n", m->user_ref);
+		LOGP(DAWORKER, LOGL_NOTICE, "aworker: USER_BIND_RESULT for unknown user_ref %u, ignoring\n", m->user_ref);
 		return;
 	}
 	if (m->u.bind_result != AWORKER_IPC_BIND_OK) {
-		LOGU(au, LOGL_ERROR, "worker %u refused USER_BIND: result %u\n", w->idx, m->u.bind_result);
+		LOGU(au, LOGL_ERROR, "the worker refused USER_BIND: result %u\n", m->u.bind_result);
 		/* Leave bind_sent set: the worker told us this cs7/ssn combination does not work, so do not spin
 		 * on it. It is retried when the worker is restarted. */
 		au->bound = false;
@@ -173,27 +133,27 @@ static void handle_bind_result(struct aworker *w, const struct aworker_ipc_msg *
 		return;
 	}
 	au->bound = true;
-	LOGU(au, LOGL_NOTICE, "bound in worker %u\n", w->idx);
+	LOGU(au, LOGL_NOTICE, "bound in the worker\n");
 	if (au->ops && au->ops->available)
 		au->ops->available(au->user);
 }
 
-static void handle_scu_up(struct aworker *w, const struct aworker_ipc_msg *m)
+static void handle_scu_up(const struct aworker_ipc_msg *m)
 {
-	struct aworker_user *au = user_by_ref(w, m->user_ref);
+	struct aworker_user *au = user_by_ref(m->user_ref);
 	struct osmo_scu_prim *prim;
 	struct msgb *upmsg;
 
 	if (!au) {
 		/* Can legitimately race an unbind, or be a record of a user we gave up on. */
-		LOGW(w, LOGL_NOTICE, "SCU_UP for unknown user_ref %u, dropping\n", m->user_ref);
+		LOGP(DAWORKER, LOGL_NOTICE, "aworker: SCU_UP for unknown user_ref %u, dropping\n", m->user_ref);
 		return;
 	}
 	if (!au->bound) {
 		LOGU(au, LOGL_NOTICE, "SCU_UP before USER_BIND_RESULT, dropping\n");
 		return;
 	}
-	upmsg = aworker_ipc_build_scu_prim(au->pool->ctx, m);
+	upmsg = aworker_ipc_build_scu_prim(au, m);
 	if (!upmsg) {
 		LOGU(au, LOGL_ERROR, "cannot allocate SCCP primitive, dropping SCU_UP\n");
 		return;
@@ -203,18 +163,18 @@ static void handle_scu_up(struct aworker *w, const struct aworker_ipc_msg *m)
 	au->user->prim_cb(au->user, &prim->oph);
 }
 
-static void handle_tx_failed(struct aworker *w, const struct aworker_ipc_msg *m)
+static void handle_tx_failed(const struct aworker_ipc_msg *m)
 {
 	const struct aworker_ipc_tx_failed *f = &m->u.tx_failed;
-	struct aworker_user *au = user_by_ref(w, m->user_ref);
+	struct aworker_user *au = user_by_ref(m->user_ref);
 
 	if (!au) {
-		LOGW(w, LOGL_NOTICE, "TX_FAILED for unknown user_ref %u, ignoring\n", m->user_ref);
+		LOGP(DAWORKER, LOGL_NOTICE, "aworker: TX_FAILED for unknown user_ref %u, ignoring\n", m->user_ref);
 		return;
 	}
 	LOGU(au, f->disposition == AWORKER_IPC_TXF_NOT_EXECUTED ? LOGL_ERROR : LOGL_FATAL,
-	     "worker %u could not send %s (seq %u, conn_id %u): %s, code %u, lib_rc %d%s\n",
-	     w->idx, aworker_ipc_msg_type_name(f->ref_type), f->ref_seq, f->conn_id,
+	     "the worker could not send %s (seq %u, conn_id %u): %s, code %u, lib_rc %d%s\n",
+	     aworker_ipc_msg_type_name(f->ref_type), f->ref_seq, f->conn_id,
 	     f->disposition == AWORKER_IPC_TXF_NOT_EXECUTED ? "not executed" : "executed with an error",
 	     f->code, f->lib_rc,
 	     f->disposition == AWORKER_IPC_TXF_NOT_EXECUTED ? "" :
@@ -224,72 +184,65 @@ static void handle_tx_failed(struct aworker *w, const struct aworker_ipc_msg *m)
 }
 
 /***********************************************************************
- * Hooks of the life cycle (struct aworker_pool_user_hooks)
+ * What the client tells (struct aworker_client_hooks)
  ***********************************************************************/
 
-static void hook_rx(struct aworker *w, const struct aworker_ipc_msg *m)
+static void hook_ready(void)
+{
+	struct aworker_user *au;
+
+	llist_for_each_entry(au, &g_users, entry)
+		user_try_bind(au);
+}
+
+static void hook_lost(void)
+{
+	struct aworker_user *au;
+
+	llist_for_each_entry(au, &g_users, entry) {
+		bool was_bound = au->bound;
+
+		au->bind_sent = false;
+		au->bound = false;
+		if (was_bound && au->ops && au->ops->unavailable)
+			au->ops->unavailable(au->user);
+	}
+}
+
+static void hook_rx(const struct aworker_ipc_msg *m)
 {
 	switch (m->type) {
 	case AWORKER_IPC_MT_USER_BIND_RESULT:
-		handle_bind_result(w, m);
+		handle_bind_result(m);
 		return;
 	case AWORKER_IPC_MT_SCU_UP:
-		handle_scu_up(w, m);
+		handle_scu_up(m);
 		return;
 	default:
-		handle_tx_failed(w, m);
+		handle_tx_failed(m);
 		return;
 	}
 }
 
-static void hook_startup_report(struct aworker_pool *pool)
+static void hook_dump(struct vty *vty)
 {
 	struct aworker_user *au;
 
-	llist_for_each_entry(au, &pool->users, entry) {
-		if (au->bound)
-			continue;
-		LOGU(au, LOGL_ERROR, "still not bound %u s after start: no worker owns cs7 instance %u."
-		     " Check that exactly one worker config file configures an 'asp' on it.\n",
-		     pool->cfg.startup_timeout, au->cs7_id);
-	}
-}
-
-static void hook_pool_stopped(struct aworker_pool *pool)
-{
-	struct aworker_user *au;
-
-	while (!llist_empty(&pool->users)) {
-		au = llist_first_entry(&pool->users, struct aworker_user, entry);
-		llist_del(&au->entry);
-		au->pool = NULL;
-		au->worker = NULL;
-		au->bind_sent = false;
-		au->bound = false;
-	}
-}
-
-static void hook_dump(struct vty *vty, struct aworker_pool *pool)
-{
-	struct aworker_user *au;
-
-	llist_for_each_entry(au, &pool->users, entry) {
+	llist_for_each_entry(au, &g_users, entry) {
 		vty_out(vty, " SCCP user '%s': cs7 instance %u, SSN %u, %s%s", au->name, au->cs7_id, au->ssn,
 			au->bound ? "bound" : (au->bind_sent ? "bind pending" : "no worker"), VTY_NEWLINE);
 	}
 }
 
-static const struct aworker_pool_user_hooks user_hooks = {
-	.worker_ready = users_try_bind_all,
-	.worker_lost = users_lose_worker,
+static const struct aworker_client_hooks client_hooks = {
+	.worker_ready = hook_ready,
+	.worker_lost = hook_lost,
 	.rx = hook_rx,
-	.startup_report = hook_startup_report,
-	.pool_stopped = hook_pool_stopped,
 	.dump = hook_dump,
 };
 
 /***********************************************************************
- * SCCP User backend: main process -> worker
+ * SCCP User backend: osmo-bsc -> worker
  ***********************************************************************/
 
 /* Common tail of all transmit operations: hand the record to the link. */
@@ -298,14 +251,13 @@ static int user_send(struct aworker_user *au, struct msgb *rec, uint8_t type, ui
 	uint32_t seq = 0;
 	int rc;
 
-	rc = aworker_ipc_link_send(au->worker->link, rec, &seq);
+	rc = aworker_ipc_link_send(aworker_client_link(), rec, &seq);
 	if (rc < 0) {
-		LOGU(au, LOGL_ERROR, "cannot send %s (conn_id %u) to worker %u: %s\n",
-		     aworker_ipc_msg_type_name(type), conn_id, au->worker->idx, strerror(-rc));
+		LOGU(au, LOGL_ERROR, "cannot send %s (conn_id %u) to the worker: %s\n", aworker_ipc_msg_type_name(type),
+		     conn_id, strerror(-rc));
 		return rc;
 	}
-	LOGU(au, LOGL_DEBUG, "sent %s (conn_id %u, seq %u) to worker %u\n", aworker_ipc_msg_type_name(type),
-	     conn_id, seq, au->worker->idx);
+	LOGU(au, LOGL_DEBUG, "sent %s (conn_id %u, seq %u) to the worker\n", aworker_ipc_msg_type_name(type), conn_id, seq);
 	return 0;
 }
 
@@ -314,11 +266,7 @@ static struct aworker_user *tx_user(struct bsc_sccp_user *user)
 {
 	struct aworker_user *au = user->worker_priv;
 
-	if (!au || !au->bound || !au->worker || !au->worker->link)
-		return NULL;
-	if (aworker_ipc_link_get_state(au->worker->link) != AWORKER_IPC_LINK_READY)
-		return NULL;
-	return au;
+	return au && au->bound && aworker_client_link() ? au : NULL;
 }
 
 /* The SCCP operations are bounded by what the pinned libosmo-sigtran transmit path can encode; see
@@ -352,7 +300,7 @@ static int w_tx_unitdata_msg(struct bsc_sccp_user *user,
 		return rc;
 	}
 	/* The encoder always takes ownership of msg, like osmo_sccp_tx_unitdata_msg(). */
-	rc = aworker_ipc_enc_tx_unitdata(au->pool->ctx, &rec, au->user_ref, calling_addr, called_addr, msg);
+	rc = aworker_ipc_enc_tx_unitdata(au, &rec, au->user_ref, calling_addr, called_addr, msg);
 	if (rc < 0) {
 		LOGU(au, LOGL_ERROR, "cannot encode TX_UNITDATA: %s\n", strerror(-rc));
 		return rc;
@@ -377,7 +325,7 @@ static int w_tx_conn_req_msg(struct bsc_sccp_user *user, uint32_t conn_id,
 		msgb_free(msg);
 		return rc;
 	}
-	rc = aworker_ipc_enc_tx_conn_req(au->pool->ctx, &rec, au->user_ref, conn_id, calling_addr, called_addr,
+	rc = aworker_ipc_enc_tx_conn_req(au, &rec, au->user_ref, conn_id, calling_addr, called_addr,
 					 msg);
 	if (rc < 0) {
 		LOGU(au, LOGL_ERROR, "cannot encode TX_CONN_REQ (conn_id %u): %s\n", conn_id, strerror(-rc));
@@ -398,7 +346,7 @@ static int w_tx_conn_resp(struct bsc_sccp_user *user, uint32_t conn_id,
 		return -ENOTCONN;
 	if ((rc = check_len(au, AWORKER_IPC_MT_TX_CONN_RESP, len)) < 0)
 		return rc;
-	rc = aworker_ipc_enc_tx_conn_resp(au->pool->ctx, &rec, au->user_ref, conn_id, resp_addr, data, len);
+	rc = aworker_ipc_enc_tx_conn_resp(au, &rec, au->user_ref, conn_id, resp_addr, data, len);
 	if (rc < 0) {
 		LOGU(au, LOGL_ERROR, "cannot encode TX_CONN_RESP (conn_id %u): %s\n", conn_id, strerror(-rc));
 		return rc;
@@ -420,7 +368,7 @@ static int w_tx_data_msg(struct bsc_sccp_user *user, uint32_t conn_id, struct ms
 		msgb_free(msg);
 		return rc;
 	}
-	rc = aworker_ipc_enc_tx_data(au->pool->ctx, &rec, au->user_ref, conn_id, msg);
+	rc = aworker_ipc_enc_tx_data(au, &rec, au->user_ref, conn_id, msg);
 	if (rc < 0) {
 		LOGU(au, LOGL_ERROR, "cannot encode TX_DATA (conn_id %u): %s\n", conn_id, strerror(-rc));
 		return rc;
@@ -437,7 +385,7 @@ static int w_tx_disconn(struct bsc_sccp_user *user, uint32_t conn_id,
 
 	if (!au)
 		return -ENOTCONN;
-	rc = aworker_ipc_enc_tx_disconn(au->pool->ctx, &rec, au->user_ref, conn_id, resp_addr, cause);
+	rc = aworker_ipc_enc_tx_disconn(au, &rec, au->user_ref, conn_id, resp_addr, cause);
 	if (rc < 0) {
 		LOGU(au, LOGL_ERROR, "cannot encode TX_DISCONN (conn_id %u): %s\n", conn_id, strerror(-rc));
 		return rc;
@@ -472,15 +420,15 @@ struct bsc_sccp_user *aworker_sccp_user_bind(void *ctx, struct osmo_ss7_instance
 	OSMO_ASSERT(prim_cb);
 	OSMO_ASSERT(name && *name && strlen(name) <= AWORKER_IPC_MAX_USER_NAME);
 
-	/* From the first user on, the life cycle reports to this side (struct aworker_pool_user_hooks). */
-	aworker_pool_set_user_hooks(&user_hooks);
+	aworker_client_set_hooks(&client_hooks);
 
-	if (!aworker_pool_get()) {
-		LOGP(DAWORKER, LOGL_ERROR, "cannot bind SCCP user '%s': the A-worker pool is not running\n", name);
+	cs7_id = osmo_ss7_instance_get_id(ss7);
+	if (cs7_id != aworker_cfg()->cs7_instance) {
+		LOGP(DAWORKER, LOGL_ERROR, "cannot bind SCCP user '%s': cs7 instance %u is not the A-worker's (%u)\n", name,
+		     cs7_id, aworker_cfg()->cs7_instance);
 		return NULL;
 	}
-	cs7_id = osmo_ss7_instance_get_id(ss7);
-	if (user_by_cs7_ssn(aworker_pool_get(), cs7_id, ssn)) {
+	if (user_by_cs7_ssn(cs7_id, ssn)) {
 		LOGP(DAWORKER, LOGL_ERROR, "cannot bind SCCP user '%s': cs7 instance %u SSN %u is already bound\n",
 		     name, cs7_id, ssn);
 		return NULL;
@@ -495,7 +443,6 @@ struct bsc_sccp_user *aworker_sccp_user_bind(void *ctx, struct osmo_ss7_instance
 		return NULL;
 	}
 
-	au->pool = aworker_pool_get();
 	au->cs7_id = cs7_id;
 	au->ssn = ssn;
 	OSMO_STRLCPY_ARRAY(au->name, name);
@@ -510,8 +457,8 @@ struct bsc_sccp_user *aworker_sccp_user_bind(void *ctx, struct osmo_ss7_instance
 		.worker_priv = au,
 	};
 
-	llist_add_tail(&au->entry, &aworker_pool_get()->users);
-	LOGU(au, LOGL_NOTICE, "SCCP user registered for the A-worker pool\n");
+	llist_add_tail(&au->entry, &g_users);
+	LOGU(au, LOGL_NOTICE, "SCCP user registered for the A-worker\n");
 	user_try_bind(au);
 	return user;
 }
@@ -520,9 +467,7 @@ struct bsc_sccp_user *aworker_sccp_user_find(uint32_t cs7_id, uint16_t ssn)
 {
 	struct aworker_user *au;
 
-	if (!aworker_pool_get())
-		return NULL;
-	au = user_by_cs7_ssn(aworker_pool_get(), cs7_id, ssn);
+	au = user_by_cs7_ssn(cs7_id, ssn);
 	return au ? au->user : NULL;
 }
 
@@ -534,23 +479,16 @@ void aworker_sccp_user_unbind(struct bsc_sccp_user *user)
 		return;
 	au = user->worker_priv;
 	if (au) {
-		if (au->bind_sent && au->worker && au->worker->link) {
-			struct msgb *rec;
-			if (aworker_ipc_enc_user_unbind(au->pool->ctx, &rec, au->user_ref) == 0)
-				aworker_ipc_link_send(au->worker->link, rec, NULL);
-		}
-		if (au->pool)
-			llist_del(&au->entry);
+		struct msgb *rec;
+
+		if (au->bind_sent && aworker_client_link() && aworker_ipc_enc_user_unbind(au, &rec, au->user_ref) == 0)
+			aworker_ipc_link_send(aworker_client_link(), rec, NULL);
+		llist_del(&au->entry);
 	}
 	talloc_free(user);
 }
 
 bool aworker_sccp_user_ready(const struct bsc_sccp_user *user)
 {
-	const struct aworker_user *au;
-
-	if (!user || user->ops != &bsc_sccp_backend_worker_ops)
-		return false;
-	au = user->worker_priv;
-	return au && au->bound;
+	return user && user->ops == &bsc_sccp_backend_worker_ops && tx_user((struct bsc_sccp_user *)user);
 }

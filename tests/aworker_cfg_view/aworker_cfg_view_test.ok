@@ -1,10 +1,9 @@
 Part A: views and rule checks
-== inline-basic
-  inline: yes
+== basic
+  A-worker: owns cs7 instance 0
   check: 0 problem(s)
-  check (supervisor mode): 0 problem(s)
-  BSC view (36 lines; file 36 lines):
-     1|! two A links, each owned by a worker
+  BSC view (31 lines; file 31 lines):
+     1|! an A link owned by the worker
      2|log stderr
      3| logging filter all 1
      4| logging level set-all notice
@@ -20,23 +19,19 @@ Part A: views and rule checks
     24| sccp-address msc0b
     25|  routing-indicator PC
     26|  point-code 0.23.1
-    30|a-worker-pool
-    31| workers 2
-    32| worker 0 cs7-instance 0
-    33| worker 1 cs7-instance 1
-    34| restart-delay 5
-    35|network
-    36| network country code 001
-  Supervisor view (36 lines; file 36 lines):
+    27|a-worker
+    28| cs7-instance 0
+    29| restart-delay 5
+    30|network
+    31| network country code 001
+  Supervisor view (31 lines; file 31 lines):
      2|log stderr
      3| logging filter all 1
      4| logging level set-all notice
-    30|a-worker-pool
-    31| workers 2
-    32| worker 0 cs7-instance 0
-    33| worker 1 cs7-instance 1
-    34| restart-delay 5
-  worker 0 view (36 lines; file 36 lines):
+    27|a-worker
+    28| cs7-instance 0
+    29| restart-delay 5
+  worker view (31 lines; file 31 lines):
      2|log stderr
      3| logging filter all 1
      4| logging level set-all notice
@@ -55,151 +50,117 @@ Part A: views and rule checks
     19| as as-a0 m3ua
     20|  asp asp-a0
     21|  routing-key 0 0.23.3
-    30|a-worker-pool
-    31| workers 2
-    32| worker 0 cs7-instance 0
-    33| worker 1 cs7-instance 1
-    34| restart-delay 5
-  worker 1 view (36 lines; file 36 lines):
-     2|log stderr
-     3| logging filter all 1
-     4| logging level set-all notice
-    22|cs7 instance 1
-    23| point-code 0.23.4
-    24| sccp-address msc0b
-    25|  routing-indicator PC
-    26|  point-code 0.23.1
-    27| asp asp-a1 2905 0 m3ua
-    28|  remote-ip 10.0.0.10
-    29|  no shutdown
-    30|a-worker-pool
-    31| workers 2
-    32| worker 0 cs7-instance 0
-    33| worker 1 cs7-instance 1
-    34| restart-delay 5
+    27|a-worker
+    28| cs7-instance 0
+    29| restart-delay 5
 == layout
-  inline: yes
+  A-worker: owns cs7 instance 2
   check: 0 problem(s)
-  BSC view (16 lines; file 16 lines):
-     1|a-worker-pool
-     2|	workers 1
-     3|	worker 0 cs7-instance 2
-     5|log file /tmp/x.log
-     6|	logging level set-all info
-     7|cs7 instance 2
-     8|	 point-code 1.2.3
-  Supervisor view (16 lines; file 16 lines):
-     1|a-worker-pool
-     2|	workers 1
-     3|	worker 0 cs7-instance 2
-     5|log file /tmp/x.log
-     6|	logging level set-all info
-  worker 0 view (16 lines; file 16 lines):
-     1|a-worker-pool
-     2|	workers 1
-     3|	worker 0 cs7-instance 2
-     7|cs7 instance 2
-     8|	 point-code 1.2.3
-     9|	 asp a2 2905 0 m3ua
-    10|	 	description not!a!comment
-    11|	 	! a comment
-    13|	 	remote-ip 10.0.0.2
-    14|	 no asp gone
-    15|	 listen m3ua 2906
-    16|	 	local-ip 10.0.0.3
+  BSC view (15 lines; file 15 lines):
+     1|a-worker
+     2|	cs7-instance 2
+     4|log file /tmp/x.log
+     5|	logging level set-all info
+     6|cs7 instance 2
+     7|	 point-code 1.2.3
+  Supervisor view (15 lines; file 15 lines):
+     1|a-worker
+     2|	cs7-instance 2
+     4|log file /tmp/x.log
+     5|	logging level set-all info
+  worker view (15 lines; file 15 lines):
+     1|a-worker
+     2|	cs7-instance 2
+     6|cs7 instance 2
+     7|	 point-code 1.2.3
+     8|	 asp a2 2905 0 m3ua
+     9|	 	description not!a!comment
+    10|	 	! a comment
+    12|	 	remote-ip 10.0.0.2
+    13|	 no asp gone
+    14|	 listen m3ua 2906
+    15|	 	local-ip 10.0.0.3
 == bad-indent-in-owned
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 1 problem(s)
     line 5: inconsistent indentation: leading whitespace must match the lines around it and reflect the node levels (the VTY parser refuses this line)
 == transport-outside-owned
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 2 problem(s)
-    line 5: asp, as and listen are only allowed in a cs7 instance owned by a worker, and no worker owns cs7 instance 5 ('worker <N> cs7-instance 5'); with the inline form the BSC never runs a SIGTRAN transport itself
-    line 7: asp, as and listen are only allowed in a cs7 instance owned by a worker, and this cs7 instance is not a valid instance number; with the inline form the BSC never runs a SIGTRAN transport itself
+    line 5: asp, as and listen are only allowed in cs7 instance 0, the A-worker's ('cs7-instance' in 'a-worker'); the BSC never runs a SIGTRAN transport itself
+    line 7: asp, as and listen are only allowed in cs7 instance 0, the A-worker's ('cs7-instance' in 'a-worker'); the BSC never runs a SIGTRAN transport itself
 == owned-without-transport
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 1 problem(s)
-    line 1: 'cs7 instance 0' is owned by worker 0 but has no asp, as or listen node: the worker would own nothing
+    line 1: 'cs7 instance 0' is owned by the A-worker but has no asp, as or listen node: the worker would own nothing
 == overlong-line
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 1 problem(s)
-    line 3: line longer than 510 characters inside a worker-owned cs7 instance
+    line 3: line longer than 510 characters inside the A-worker's cs7 instance
 == exit-end
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 2 problem(s)
-    line 3: 'exit' / 'end' inside a worker-owned cs7 instance: the node structure of this section must follow from the indentation alone
-    line 7: 'exit' / 'end' inside 'a-worker-pool': the node structure of this section must follow from the indentation alone
+    line 3: 'exit' / 'end' inside the A-worker's cs7 instance: the node structure of this section must follow from the indentation alone
+    line 6: 'exit' / 'end' inside 'a-worker': the node structure of this section must follow from the indentation alone
 == duplicate-owned-section
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 1 problem(s)
-    line 3: 'cs7 instance 0' owned by worker 0 appears more than once (first at line 1); a worker-owned instance is configured in one section
-== both-forms-one-worker
-  inline: yes
-  check: 1 problem(s)
-    line 6: worker 0 is configured twice: 'worker 0 config-file' (line 5) and 'worker 0 cs7-instance' (line 6); a worker uses exactly one form
-== mixed-pool
-  inline: yes
-  check: 1 problem(s)
-    line 6: worker 0 uses 'config-file' (line 5) and worker 1 uses 'cs7-instance' (line 6); all workers of a pool use the same form
-== file-form-supervisor-mode
-  inline: no
-  check: 0 problem(s)
-  check (supervisor mode): 1 problem(s)
-    line 5: worker 0 uses 'config-file', but the Supervisor accepts only the inline form 'worker 0 cs7-instance <N>' with the cs7 instance in this file
-== inline-supervisor-mode
-  inline: yes
-  check: 0 problem(s)
-  check (supervisor mode): 0 problem(s)
-== missing-owned-section
-  inline: yes
-  check: 1 problem(s)
-    line 6: worker 1 owns cs7 instance 7, but this file has no 'cs7 instance 7' section
-== two-workers-one-instance
-  inline: yes
-  check: 1 problem(s)
-    line 6: cs7 instance 0 is assigned to worker 0 (line 5) and to worker 1; each cs7 instance belongs to exactly one worker
+    line 3: 'cs7 instance 0' owned by the A-worker appears more than once (first at line 1); it is configured in one section
 == protocol-conflict
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 1 problem(s)
-    line 2: 'cs7 instance 0' (owned by worker 0) names more than one ASP protocol
-== declaration-beyond-workers
-  inline: yes
-  check: 1 problem(s)
-    line 4: asp, as and listen are only allowed in a cs7 instance owned by a worker, and no worker owns cs7 instance 2 ('worker <N> cs7-instance 2'); with the inline form the BSC never runs a SIGTRAN transport itself
+    line 2: 'cs7 instance 0' (owned by the A-worker) names more than one ASP protocol
 == dedent-between-levels
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 2 problem(s)
-    line 1: 'cs7 instance 0' is owned by worker 0 but has no asp, as or listen node: the worker would own nothing
+    line 1: 'cs7 instance 0' is owned by the A-worker but has no asp, as or listen node: the worker would own nothing
     line 3: inconsistent indentation: leading whitespace must match the lines around it and reflect the node levels (the VTY parser refuses this line)
 == highest-instance
-  inline: yes
+  A-worker: owns cs7 instance 15
   check: 0 problem(s)
-  BSC view (5 lines; file 5 lines):
+  BSC view (4 lines; file 4 lines):
      1|cs7 instance 15
-     3|a-worker-pool
-     4| workers 1
-     5| worker 0 cs7-instance 15
-  Supervisor view (5 lines; file 5 lines):
-     3|a-worker-pool
-     4| workers 1
-     5| worker 0 cs7-instance 15
-  worker 0 view (5 lines; file 5 lines):
+     3|a-worker
+     4| cs7-instance 15
+  Supervisor view (4 lines; file 4 lines):
+     3|a-worker
+     4| cs7-instance 15
+  worker view (4 lines; file 4 lines):
      1|cs7 instance 15
      2| asp a 2905 0 m3ua
-     3|a-worker-pool
-     4| workers 1
-     5| worker 0 cs7-instance 15
+     3|a-worker
+     4| cs7-instance 15
 == declaration-removed
-  inline: no
+  A-worker: none
   check: 0 problem(s)
 == number-with-trailing-characters
-  inline: no
+  A-worker: none
   check: 0 problem(s)
-== file-form
-  inline: no
+== missing-owned-section
+  A-worker: owns cs7 instance 7
+  check: 2 problem(s)
+    line 4: the A-worker owns cs7 instance 7, but this file has no 'cs7 instance 7' section
+    line 2: asp, as and listen are only allowed in cs7 instance 7, the A-worker's ('cs7-instance' in 'a-worker'); the BSC never runs a SIGTRAN transport itself
+== declared-twice
+  A-worker: owns cs7 instance 0
   check: 0 problem(s)
-== pool-disabled
-  inline: no
+  BSC view (5 lines; file 5 lines):
+     1|cs7 instance 0
+     3|a-worker
+     4| cs7-instance 7
+     5| cs7-instance 0
+  Supervisor view (5 lines; file 5 lines):
+     3|a-worker
+     4| cs7-instance 7
+     5| cs7-instance 0
+  worker view (5 lines; file 5 lines):
+     1|cs7 instance 0
+     2| asp a 2905 0 m3ua
+     3|a-worker
+     4| cs7-instance 7
+     5| cs7-instance 0
+== a-worker-pool-section
+  A-worker: none
   check: 0 problem(s)
 Part B: views parsed by the real VTY parsers
   BSC view:
@@ -212,28 +173,19 @@ Part B: views parsed by the real VTY parsers
   Supervisor view:
     parse: ok
     instance-1 transport sockets: 0
-  worker 0 view:
-    parse: ok
-    cs7 instance 0: point-code 0.23.3
-      AS m3ua
-      ASP asp-a0 (m3ua)
-    sccp-address msc0: cs7 instance 0, point-code 0.23.1
-    instance-1 transport sockets: 0
-  worker 1 view:
+  worker view:
     parse: ok
     cs7 instance 1: point-code 0.23.4
+      AS m3ua
       ASP asp-a1 (m3ua)
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
     instance-1 transport sockets: 1
-  BSC view == legacy main file: yes
-  worker 0 view == legacy worker 0 file: yes
-  worker 1 view == legacy worker 1 file: yes
+  BSC view == the file without the transport nodes: yes
   whole file (for comparison):
     parse: ok
     cs7 instance 0: point-code 0.23.3
-      AS m3ua
-      ASP asp-a0 (m3ua)
     cs7 instance 1: point-code 0.23.4
+      AS m3ua
       ASP asp-a1 (m3ua)
     sccp-address msc0: cs7 instance 0, point-code 0.23.1
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
@@ -242,30 +194,29 @@ Part B: views parsed by the real VTY parsers
     parse: ok
     cs7 instance 0: point-code 0.23.3
     instance-1 transport sockets: 0
-  worker-only parse error, worker 0 view:
+  worker-only parse error, worker view:
     parse: refused
     cs7 instance 0: point-code 0.23.3
       ASP asp-a0 (m3ua)
     instance-1 transport sockets: 0
-  unusable local address, worker 0 view:
+  unusable local address, worker view:
     parse: ok
     cs7 instance 0: point-code 0.23.3
       ASP asp-a0 (m3ua)
     instance-1 transport sockets: 0
 Part C: osmo-bsc entry points
-  prescan inline consistent: 0
-  prescan both forms on one worker: -22
-  prescan file form with an asp in the main file: -22
-  prescan no pool, asp in the main file: 0
-  read inline file:
+  prescan, consistent: 0
+  prescan, an asp outside the worker's instance: -22
+  prescan, no A-worker, an asp: 0
+  read a file with an A-worker:
     parse: ok
-    VTY config file: set (writing it is refused: inline form)
+    VTY config file: set (writing it is refused: A-worker)
     cs7 instance 0: point-code 0.23.3
     cs7 instance 1: point-code 0.23.4
     sccp-address msc0: cs7 instance 0, point-code 0.23.1
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
     instance-1 transport sockets: 0
-  read file without a pool:
+  read a file without one:
     parse: ok
     VTY config file: set (write file saves to it)
     cs7 instance 0: point-code 0.23.3
@@ -273,18 +224,11 @@ Part C: osmo-bsc entry points
     sccp-address msc0: cs7 instance 0, point-code 0.23.1
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
     instance-1 transport sockets: 0
-  VTY config-file then cs7-instance: -22
-  VTY cs7-instance then config-file: -22
-  VTY cs7-instance, no ..., config-file: 0
-  written configuration:
-    a-worker-pool
-     workers 2
-     worker 0 cs7-instance 3
-     worker 1 cs7-instance 0
-  written configuration, inline declaration only:
-    a-worker-pool
-     workers 0
-     worker 2 cs7-instance 5
+  read a file with an 'a-worker-pool':
+    parse: refused
+    VTY config file: set (write file saves to it)
+    cs7 instance 0: point-code 0.23.3
+    instance-1 transport sockets: 0
 Part D: the source configuration is read once
   D1: aworker_cfg_read_stable()
     unchanged file: ok
@@ -300,28 +244,24 @@ Part D: the source configuration is read once
     shrank during the read: -ESTALE (changed while read)
     symlink pointed at another file during the read (file read untouched): -ESTALE (changed while read)
     replaced by a FIFO between the check and the open (does not block): -EINVAL (not a regular file)
-  D2: one open and one buffer for a pool configuration; no pool: as before
-    inline pool:
+  D2: one open and one buffer with an A-worker; without: as before
+    A-worker:
       prescan 0, read 0; opened 1 time(s); cs7 instance 0 point-code 0.23.3; VTY config file set
-    inline pool, file rewritten after the prescan (the buffer is parsed):
+    A-worker, file rewritten after the prescan (the buffer is parsed):
       prescan 0, read 0; opened 2 time(s) (one of them the test rewriting it); cs7 instance 0 point-code 0.23.3; VTY config file set
-    inline pool, read without a prescan:
+    A-worker, read without a prescan:
       prescan 0, read 0; opened 1 time(s); cs7 instance 0 point-code 0.23.3; VTY config file set
-    file-form pool:
-      prescan 0, read 0; opened 1 time(s); cs7 instance 0 point-code 0.23.3; VTY config file set
-    file-form pool, file rewritten after the prescan (the buffer is parsed):
-      prescan 0, read 0; opened 2 time(s) (one of them the test rewriting it); cs7 instance 0 point-code 0.23.3; VTY config file set
-    no pool (legacy: parsed from the path):
+    none (parsed from the path):
       prescan 0, read 0; opened 2 time(s); cs7 instance 0 point-code 0.23.3; VTY config file set
-    no pool, file rewritten after the prescan (legacy: the new contents):
+    none, file rewritten after the prescan (the new contents):
       prescan 0, read 0; opened 3 time(s) (one of them the test rewriting it); cs7 instance 0 point-code 0.23.5; VTY config file set
-  D3: a file not readable in one stable pass: refused with a pool, as before without
-    file-form pool, exactly 16 MiB: prescan 0
-    file-form pool, 16 MiB + 1: prescan -22
-    no pool, 16 MiB + 1: prescan 0
-    inline pool, changed while read: prescan -22
-    no pool, changed while read: prescan 0
-    inline pool from a FIFO: prescan -22
+  D3: a file not readable in one stable pass: refused with an A-worker, as before without
+    A-worker, exactly 16 MiB: prescan 0
+    A-worker, 16 MiB + 1: prescan -22
+    none, 16 MiB + 1: prescan 0
+    A-worker, changed while read: prescan -22
+    none, changed while read: prescan 0
+    A-worker from a FIFO: prescan -22
   D4: one check alone in charge (fstat() and pread() wrapped)
     short read (SR6): the file is truncated to 17 of its 34 octets right before it is read:
       1. BEFORE_OPEN hook
@@ -349,119 +289,7 @@ Part D: the source configuration is read once
       6. fstat #2 = 34 octets; mtime and ctime of fstat #1 reported
       7. pread(offset 0, 34 octets) = 34
       result: ok; buffer returned: yes
-  D5: file-form pool, parsed by path (as before) and from the buffer read once
-    valid; comments, an empty line, the last line without a newline:
-      by path:   prescan 0, read 0; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
-      by buffer: prescan 0, read 0; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
-      VTY config file: the same, the file
-      'show running-config': identical (76 lines)
-      stderr: identical (0 octets)
-      'show running-config' (both):
-        | 
-        | Current configuration:
-        | !
-        | !
-        | log stderr blocking-io
-        |  logging filter all 1
-        |  logging color 1
-        |  logging print category-hex 1
-        |  logging print category 0
-        |  logging print thread-id 0
-        |  logging timestamp 0
-        |  logging print file 0
-        |  (the ' logging level' lines are not shown)
-        | !
-        | line vty
-        |  no login
-        | !
-        | cs7 instance 0
-        |  network-indicator international
-        |  point-code 0.23.3
-        | a-worker-pool
-        |  workers 2
-        |  worker 0 config-file /nonexistent/w0.cfg
-        |  worker 1 config-file /nonexistent/w1.cfg
-        | end
-    invalid: an unknown command, more configuration after it:
-      by path:   prescan 0, read -22; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
-      by buffer: prescan 0, read -22; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
-      VTY config file: the same, the file
-      'show running-config': identical (75 lines)
-      stderr: identical (89 octets)
-      stderr, by path:
-        | There is no such command.
-        | Error occurred during reading the below line:
-        | no-such-command
-        | 
-      stderr, by buffer:
-        | There is no such command.
-        | Error occurred during reading the below line:
-        | no-such-command
-        | 
-    invalid: an argument the command does not accept:
-      by path:   prescan 0, read -22; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code (no PC)
-      by buffer: prescan 0, read -22; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code (no PC)
-      VTY config file: the same, the file
-      'show running-config': identical (71 lines)
-      stderr: identical (182 octets)
-      stderr, by path:
-        | \x1b[38;5;43m<0024> 0: Error parsing Pointcode 'not-a-point-code'\x1b[0;m
-        | Error occurred during reading the below line:
-        |  point-code not-a-point-code
-        | 
-        | Invalid point code (not-a-point-code)
-      stderr, by buffer:
-        | \x1b[38;5;43m<0024> 0: Error parsing Pointcode 'not-a-point-code'\x1b[0;m
-        | Error occurred during reading the below line:
-        |  point-code not-a-point-code
-        | 
-        | Invalid point code (not-a-point-code)
-    NUL octets: inside a line, at the start of a line, inside a pool line, at the very end:
-      by path:   prescan 0, read 0; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
-      by buffer: prescan 0, read 0; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
-      VTY config file: the same, the file
-      'show running-config': identical (75 lines)
-      stderr: identical (0 octets)
-      'show running-config' (both):
-        | 
-        | Current configuration:
-        | !
-        | !
-        | log stderr blocking-io
-        |  logging filter all 1
-        |  logging color 1
-        |  logging print category-hex 1
-        |  logging print category 0
-        |  logging print thread-id 0
-        |  logging timestamp 0
-        |  logging print file 0
-        |  (the ' logging level' lines are not shown)
-        | !
-        | line vty
-        |  no login
-        | !
-        | cs7 instance 0
-        |  network-indicator international
-        |  point-code 0.23.3
-        | a-worker-pool
-        |  workers 1
-        |  worker 0 config-file /nonexistent/w0.cfg
-        | end
-      stderr, by path:
-        | (empty)
-      stderr, by buffer:
-        | (empty)
-    NUL octet right after the pool node's name:
-      by path:   prescan 0, read 0; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
-      by buffer: prescan 0, read 0; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
-      VTY config file: the same, the file
-      'show running-config': identical (75 lines)
-      stderr: identical (0 octets)
-      stderr, by path:
-        | (empty)
-      stderr, by buffer:
-        | (empty)
-Part E: worker logging views (D-2)
+Part E: worker logging views
   E1: logging target scoping in the real VTY parser
     nothing (the targets a process starts with):
       parse: 0; log targets afterwards:
@@ -578,11 +406,11 @@ Part E: worker logging views (D-2)
          logging print file 0
          logging level: notice for all categories
       log file on disk: no
-  E2: views of a file with every kind of log target, two workers
+  E2: views of a file with every kind of log target
 == logging-all
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 0 problem(s)
-  BSC view (45 lines; file 45 lines):
+  BSC view (41 lines; file 41 lines):
      1|! logging, every kind of target
      2|log stderr
      3| logging filter all 1
@@ -619,11 +447,9 @@ Part E: worker logging views (D-2)
     35| point-code 0.23.3
     38|cs7 instance 1
     39| point-code 0.23.4
-    42|a-worker-pool
-    43| workers 2
-    44| worker 0 cs7-instance 0
-    45| worker 1 cs7-instance 1
-  Supervisor view (45 lines; file 45 lines):
+    40|a-worker
+    41| cs7-instance 0
+  Supervisor view (41 lines; file 41 lines):
      2|log stderr
      3| logging filter all 1
      4| logging level set-all notice
@@ -649,11 +475,9 @@ Part E: worker logging views (D-2)
     25|	logging level set-all debug
     30|log stderr
     31| logging print level 1
-    42|a-worker-pool
-    43| workers 2
-    44| worker 0 cs7-instance 0
-    45| worker 1 cs7-instance 1
-  worker 0 view (45 lines; file 45 lines):
+    40|a-worker
+    41| cs7-instance 0
+  worker view (41 lines; file 41 lines):
      2|log stderr
      3| logging filter all 1
      4| logging level set-all notice
@@ -676,67 +500,35 @@ Part E: worker logging views (D-2)
     35| point-code 0.23.3
     36| asp asp-a0 2905 0 m3ua
     37|  remote-ip 10.0.0.10
-    42|a-worker-pool
-    43| workers 2
-    44| worker 0 cs7-instance 0
-    45| worker 1 cs7-instance 1
-  worker 1 view (45 lines; file 45 lines):
-     2|log stderr
-     3| logging filter all 1
-     4| logging level set-all notice
-    14|log syslog daemon
-    15| logging level set-all error
-    16|log systemd-journal raw
-    17| logging level set-all notice
-    18|log gsmtap 127.0.0.1
-    19| logging level set-all fatal
-    20|log alarms 98
-    21| logging level set-all error
-    22|log emscripten
-    23| logging level set-all notice
-    27|no log syslog
-    28|no log gsmtap
-    29|no log stderr
-    30|log stderr
-    31| logging print level 1
-    38|cs7 instance 1
-    39| point-code 0.23.4
-    40| asp asp-a1 2905 0 m3ua
-    41|  remote-ip 10.0.0.11
-    42|a-worker-pool
-    43| workers 2
-    44| worker 0 cs7-instance 0
-    45| worker 1 cs7-instance 1
+    40|a-worker
+    41| cs7-instance 0
 == logging-bad-indent-in-file-target
-  inline: yes
+  A-worker: owns cs7 instance 0
   check: 2 problem(s)
-    line 8: worker 0 owns cs7 instance 0, but this file has no 'cs7 instance 0' section
+    line 7: the A-worker owns cs7 instance 0, but this file has no 'cs7 instance 0' section
     line 3: inconsistent indentation: leading whitespace must match the lines around it and reflect the node levels (the VTY parser refuses this line)
-  BSC view (8 lines; file 8 lines):
+  BSC view (7 lines; file 7 lines):
      1|log file /var/log/osmocom/osmo-bsc.log
      2| logging level set-all info
      3|	logging timestamp 1
      4|log stderr
      5| logging level set-all notice
-     6|a-worker-pool
-     7| workers 1
-     8| worker 0 cs7-instance 0
-  Supervisor view (8 lines; file 8 lines):
+     6|a-worker
+     7| cs7-instance 0
+  Supervisor view (7 lines; file 7 lines):
      1|log file /var/log/osmocom/osmo-bsc.log
      2| logging level set-all info
      3|	logging timestamp 1
      4|log stderr
      5| logging level set-all notice
-     6|a-worker-pool
-     7| workers 1
-     8| worker 0 cs7-instance 0
-  worker 0 view (8 lines; file 8 lines):
+     6|a-worker
+     7| cs7-instance 0
+  worker view (7 lines; file 7 lines):
      4|log stderr
      5| logging level set-all notice
-     6|a-worker-pool
-     7| workers 1
-     8| worker 0 cs7-instance 0
-  E3: the BSC view and the worker views, really parsed
+     6|a-worker
+     7| cs7-instance 0
+  E3: the BSC view and the worker view, really parsed
     BSC view:
       parse: 0; log targets afterwards:
         log stderr
@@ -769,7 +561,7 @@ Part E: worker logging views (D-2)
          logging print file 1
          logging level: error for all categories
       log file on disk: yes
-    worker 0 view:
+    worker view:
       parse: 0; log targets afterwards:
         log stderr
          logging filter all 1
@@ -791,30 +583,7 @@ Part E: worker logging views (D-2)
          logging print file 1
          logging level: error for all categories
       log file on disk: no
-    worker 0: file target: none; every other target as the BSC has it: yes
-    worker 1 view:
-      parse: 0; log targets afterwards:
-        log stderr
-         logging filter all 1
-         logging color 1
-         logging print category-hex 1
-         logging print category 1
-         logging print thread-id 0
-         logging timestamp 0
-         logging print level 1
-         logging print file 0
-         logging level: notice for all categories
-        log alarms 98
-         logging filter all 0
-         logging color 1
-         logging print category-hex 1
-         logging print category 0
-         logging print thread-id 0
-         logging timestamp 0
-         logging print file 1
-         logging level: error for all categories
-      log file on disk: no
-    worker 1: file target: none; every other target as the BSC has it: yes
+    worker: file target: none; every other target as the BSC has it: yes
     'no log file', BSC view:
       parse: 0; log targets afterwards:
         log stderr
@@ -827,7 +596,7 @@ Part E: worker logging views (D-2)
          logging print file 0
          logging level: info for all categories
       log file on disk: yes
-    'no log file', worker 0 view:
+    'no log file', worker view:
       parse: 0; log targets afterwards:
         log stderr
          logging filter all 1
@@ -868,109 +637,94 @@ Part E: worker logging views (D-2)
     '! no log file /x.log': log_file 0, no_log 0
     'log stderr': log_file 0, no_log 0
     'log stderr': log_file 0, no_log 0
-Part F: the worker-view check (D-13)
+Part F: the worker-view check
   F1: the builder's worker views pass the check
-    inline-basic (worker 0): accepted
-    inline-basic (worker 1): accepted
-    real (worker 0): accepted
-    real (worker 1): accepted
-    logging-all (worker 0): accepted
-    logging-all (worker 1): accepted
-    d2-inline (worker 0): accepted
+    basic: accepted
+    real: accepted
+    logging-all: accepted
+    d2: accepted
   F2: one case per rule
-    valid (worker 0): accepted
-    valid, with comments, blank lines and the other targets' forms (worker 0): accepted
-    'log file' (worker 0): REFUSED
-      line 11: 'log file' / 'no log file' in a worker view: a worker never writes the BSC's log files (D-2)
-    'no log file' (worker 0): REFUSED
-      line 11: 'log file' / 'no log file' in a worker view: a worker never writes the BSC's log files (D-2)
-    'log file' indented below 'log stderr' (worker 0): REFUSED
+    valid: accepted
+    valid, with comments, blank lines and the other targets' forms: accepted
+    'log file': REFUSED
+      line 9: 'log file' / 'no log file' in a worker view: a worker never writes the BSC's log files (D-2)
+    'no log file': REFUSED
+      line 9: 'log file' / 'no log file' in a worker view: a worker never writes the BSC's log files (D-2)
+    'log file' indented below 'log stderr': REFUSED
       line 2: 'log' / 'no log' below another command: log targets are configured at the top level only
       line 2: 'log file' / 'no log file' in a worker view: a worker never writes the BSC's log files (D-2)
-    'log stderr' indented below the cs7 instance (worker 0): REFUSED
-      line 11: 'log' / 'no log' below another command: log targets are configured at the top level only
-    'logging ...' at the top level (worker 0): REFUSED
-      line 11: 'logging' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    'logging ...' below the cs7 instance (worker 0): REFUSED
-      line 11: 'logging ...' outside a 'log <target>' section
-    another worker's cs7 instance, with a transport (worker 0): REFUSED
-      line 11: cs7 instance 1 is not worker 0's (it owns only cs7 instance 0)
-    another cs7 instance, configuration only (worker 0): REFUSED
-      line 11: cs7 instance 5 is not worker 0's (it owns only cs7 instance 0)
-    a cs7 instance that is not a valid number (worker 0): REFUSED
-      line 11: a cs7 instance that is not a valid instance number (worker 0: it owns only cs7 instance 0)
-    another cs7 command (worker 0): REFUSED
-      line 11: 'cs7' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    worker 1's view, checked as worker 0 (worker 0): REFUSED
-      line 3: worker 0 owns cs7 instance 0, but the worker view has no 'cs7 instance 0' section
-      line 5: cs7 instance 1 is not worker 0's (it owns only cs7 instance 0)
-    own cs7 instance missing (worker 0): REFUSED
-      line 3: worker 0 owns cs7 instance 0, but the worker view has no 'cs7 instance 0' section
-    own cs7 instance twice (worker 0): REFUSED
-      line 11: 'cs7 instance 0' appears more than once in the worker view (first at line 7)
-    own cs7 instance without a transport (worker 0): REFUSED
-      line 4: 'cs7 instance 0' has no asp, as or listen node: worker 0 would own nothing
-    a transport below another command than its cs7 instance (worker 0): REFUSED
-      line 6: 'line' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    no 'a-worker-pool' section (worker 0): REFUSED
-      line 0: the worker view has no 'a-worker-pool' section, so it does not declare worker 0
-      line 1: cs7 instance 0 is not worker 0's (it owns none here)
-    worker not declared (worker 2, 'workers 2') (worker 2): REFUSED
-      line 3: the 'a-worker-pool' section does not declare worker 2 ('workers 2')
-      line 7: cs7 instance 0 is not worker 2's (it owns none here)
-    worker index beyond the largest pool (worker 16): REFUSED
-      line 3: the 'a-worker-pool' section does not declare worker 16 ('workers 2')
-      line 7: cs7 instance 0 is not worker 16's (it owns none here)
-    worker declared with 'config-file' only (worker 0): REFUSED
-      line 3: worker 0 is not declared with the inline form 'worker 0 cs7-instance <X>'; it is declared with 'config-file'
-      line 4: cs7 instance 0 is not worker 0's (it owns none here)
-    worker declared in both forms (worker 0): REFUSED
-      line 4: worker 0 is declared twice: 'worker 0 config-file' (line 3) and 'worker 0 cs7-instance' (line 4)
-      line 5: cs7 instance 0 is not worker 0's (it owns none here)
-    'line vty' (a BSC section) (worker 0): REFUSED
-      line 11: 'line' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    'network' (a BSC section) (worker 0): REFUSED
-      line 11: 'network' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    'msc 0' (a BSC section) (worker 0): REFUSED
-      line 11: 'msc' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    'exit' below the cs7 instance (worker 0): REFUSED
-      line 11: 'exit' / 'end' in a worker view: its node structure must follow from the indentation alone
-    'exit' in a log target (worker 0): REFUSED
+    'log stderr' indented below the cs7 instance: REFUSED
+      line 9: 'log' / 'no log' below another command: log targets are configured at the top level only
+    'logging ...' at the top level: REFUSED
+      line 9: 'logging' is not part of a worker view (only 'log' targets, 'no log', 'a-worker' and the worker's own cs7 instance are)
+    'logging ...' below the cs7 instance: REFUSED
+      line 9: 'logging ...' outside a 'log <target>' section
+    another worker's cs7 instance, with a transport: REFUSED
+      line 9: cs7 instance 1 is not the worker's
+    another cs7 instance, configuration only: REFUSED
+      line 9: cs7 instance 5 is not the worker's
+    a cs7 instance that is not a valid number: REFUSED
+      line 9: a cs7 instance that is not a valid instance number
+    another cs7 command: REFUSED
+      line 9: 'cs7' is not part of a worker view (only 'log' targets, 'no log', 'a-worker' and the worker's own cs7 instance are)
+    a view with another cs7 instance only: REFUSED
+      line 2: the worker owns cs7 instance 0, but the worker view has no 'cs7 instance 0' section
+      line 3: cs7 instance 1 is not the worker's
+    own cs7 instance missing: REFUSED
+      line 2: the worker owns cs7 instance 0, but the worker view has no 'cs7 instance 0' section
+    own cs7 instance twice: REFUSED
+      line 9: 'cs7 instance 0' appears more than once in the worker view (first at line 5)
+    own cs7 instance without a transport: REFUSED
+      line 3: 'cs7 instance 0' has no asp, as or listen node: the worker would own nothing
+    a transport below another command than its cs7 instance: REFUSED
+      line 5: 'line' is not part of a worker view (only 'log' targets, 'no log', 'a-worker' and the worker's own cs7 instance are)
+    no 'a-worker' section: REFUSED
+      line 0: the worker view has no 'a-worker' section with a 'cs7-instance'
+      line 1: cs7 instance 0 is not the worker's
+    an 'a-worker' section without 'cs7-instance': REFUSED
+      line 1: the worker view has no 'a-worker' section with a 'cs7-instance'
+      line 3: cs7 instance 0 is not the worker's
+    'line vty' (a BSC section): REFUSED
+      line 9: 'line' is not part of a worker view (only 'log' targets, 'no log', 'a-worker' and the worker's own cs7 instance are)
+    'network' (a BSC section): REFUSED
+      line 9: 'network' is not part of a worker view (only 'log' targets, 'no log', 'a-worker' and the worker's own cs7 instance are)
+    'msc 0' (a BSC section): REFUSED
+      line 9: 'msc' is not part of a worker view (only 'log' targets, 'no log', 'a-worker' and the worker's own cs7 instance are)
+    'exit' below the cs7 instance: REFUSED
+      line 9: 'exit' / 'end' in a worker view: its node structure must follow from the indentation alone
+    'exit' in a log target: REFUSED
       line 2: 'exit' / 'end' in a worker view: its node structure must follow from the indentation alone
-    'end' at the top level (worker 0): REFUSED
-      line 11: 'exit' / 'end' in a worker view: its node structure must follow from the indentation alone
-    inconsistent indentation (worker 0): REFUSED
-      line 11: inconsistent indentation: leading whitespace must match the lines around it and reflect the node levels (the VTY parser refuses this line)
-    a line longer than the parser reads at once (worker 0): REFUSED
-      line 11: line longer than 510 characters
-      line 12: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    empty (worker 0): REFUSED
+    'end' at the top level: REFUSED
+      line 9: 'exit' / 'end' in a worker view: its node structure must follow from the indentation alone
+    inconsistent indentation: REFUSED
+      line 9: inconsistent indentation: leading whitespace must match the lines around it and reflect the node levels (the VTY parser refuses this line)
+    a line longer than the parser reads at once: REFUSED
+      line 9: line longer than 510 characters
+      line 10: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' is not part of a worker view (only 'log' targets, 'no log', 'a-worker' and the worker's own cs7 instance are)
+    empty: REFUSED
       line 0: the worker view is empty
-    exactly AWORKER_CFG_SNAPSHOT_MAX octets (worker 0): accepted
-    AWORKER_CFG_SNAPSHOT_MAX + 1 octets (worker 0): REFUSED
+    exactly AWORKER_CFG_SNAPSHOT_MAX octets: accepted
+    AWORKER_CFG_SNAPSHOT_MAX + 1 octets: REFUSED
       line 0: the worker view has 1048577 octets, more than the 1048576 a worker accepts
   F3: refused views are never parsed: no cs7 instance, no ASP, no socket
-    worker 1's view (worker 1):
+    the worker's view:
       check: ok; parse: ok
       cs7 instances afterwards: 1
     cs7 instance 1: point-code 0.23.4
+      AS m3ua
       ASP asp-a1 (m3ua)
     sccp-address msc0b: cs7 instance 1, point-code 0.23.1
     instance-1 transport sockets: 1
-    worker 1's view, given to worker 0 (worker 0):
-      check: 2 problem(s), first on line 32; not parsed
+    with a 'log file':
+      check: 1 problem(s), first on line 26; not parsed
       cs7 instances afterwards: 0
     instance-1 transport sockets: 0
-    worker 1's view with a 'log file' (worker 1):
-      check: 1 problem(s), first on line 34; not parsed
+    with an 'exit':
+      check: 1 problem(s), first on line 26; not parsed
       cs7 instances afterwards: 0
     instance-1 transport sockets: 0
-    worker 1's view with an 'exit' (worker 1):
-      check: 1 problem(s), first on line 34; not parsed
-      cs7 instances afterwards: 0
-    instance-1 transport sockets: 0
-    worker 0's view with worker 1's cs7 instance added (worker 0):
-      check: 1 problem(s), first on line 34; not parsed
+    with another cs7 instance added:
+      check: 1 problem(s), first on line 26; not parsed
       cs7 instances afterwards: 0
     instance-1 transport sockets: 0
 PASSED

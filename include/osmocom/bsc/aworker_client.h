@@ -1,4 +1,4 @@
-/* osmo-bsc in supervisor mode: the session client towards the bsc-aworker Supervisor (S2-7) */
+/* osmo-bsc's session client towards the bsc-aworker Supervisor */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -17,43 +17,66 @@
  */
 #pragma once
 
-/* THE SESSION CLIENT (SUP 12, plan S2-7)
- * ======================================
- * With 'mode supervisor' osmo-bsc starts no worker. It runs the pool in client mode (aworker_pool_start_client()) and
- * this client:
+/* THE SESSION CLIENT
+ * ==================
+ * With an 'a-worker' configured osmo-bsc runs no SIGTRAN stack and starts no process. This client:
  *  - connects to 'supervisor-socket'; while that fails, it tries again with a backoff (AWORKER_CLIENT_RETRY_MIN_MS,
  *    doubling up to AWORKER_CLIENT_RETRY_MAX_MS);
  *  - sends SESSION_OPEN with its canonical document (aworker_canon.h) in a sealed memfd;
- *  - SESSION_REJECT for version, config-mismatch or bad-document is a global configuration error: it is logged with the
- *    Supervisor's detail and osmo-bsc exits 1 (D-S3). busy and no-sessions are transient (the last session is still
- *    closing, or the pool is stopping): the client keeps trying with the backoff (decided 2026-11-22);
- *  - SESSION_ACCEPT: each WORKER_UP gives a worker's data link to the pool, which binds the SCCP users over it as
- *    soon as the worker is READY (aworker_users.c, unchanged); WORKER_DOWN makes that worker's users unavailable;
+ *  - SESSION_REJECT for version, config-mismatch or bad-document is a configuration error: it is logged with the
+ *    Supervisor's detail and osmo-bsc exits 1. busy and no-sessions are transient (the last session is still closing, or
+ *    the Supervisor is stopping): the client keeps trying;
+ *  - SESSION_ACCEPT, then WORKER_UP: gives the worker's data link, over which the SCCP users are bound (aworker_users.c);
+ *    WORKER_DOWN, or the data link's end: the worker is unavailable until the next WORKER_UP;
  *  - answers the Supervisor's session ECHO (the link does), and echoes the Supervisor itself every
- *    session-echo-interval: an unanswered ECHO is only logged (SUP 9.2: the data links go to the workers directly);
+ *    session-echo-interval: an unanswered ECHO is only logged, as the data link goes to the worker directly;
  *  - the session's end (EOF -- e.g. the Supervisor died -- , a link error, or SESSION_CLOSE from the Supervisor)
- *    makes every worker unavailable, and the client connects again with the backoff;
+ *    makes the worker unavailable, and the client connects again with the backoff;
  *  - aworker_client_stop(), at a planned stop of osmo-bsc: SESSION_CLOSE, written within a bounded time, then the
- *    links are closed. No GOODBYE, no signal: the workers are the Supervisor's and stay up (DETACHED). */
+ *    links are closed. No GOODBYE, no signal: the worker is the Supervisor's and stays up (DETACHED). */
 
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <osmocom/bsc/aworker_ipc.h>
+
+struct aworker_ipc_link;
 struct vty;
 
 #define AWORKER_CLIENT_RETRY_MIN_MS	1000
-#define AWORKER_CLIENT_RETRY_MAX_MS	30000
+/* A local connect() costs next to nothing, while the A interface is down for as long as this waits on. */
+#define AWORKER_CLIENT_RETRY_MAX_MS	5000
 
-/*! Start the pool in client mode and the session client. \returns 0, or -errno (no pool, no canonical document). */
+/*! What the client tells the SCCP user side (aworker_users.c), which sets it. */
+struct aworker_client_hooks {
+	/*! The worker can be used over aworker_client_link(). */
+	void (*worker_ready)(void);
+	/*! It cannot any more; called once per worker_ready. */
+	void (*worker_lost)(void);
+	/*! USER_BIND_RESULT, SCU_UP or TX_FAILED received from it. */
+	void (*rx)(const struct aworker_ipc_msg *m);
+	/*! End of 'show a-worker'. */
+	void (*dump)(struct vty *vty);
+};
+void aworker_client_set_hooks(const struct aworker_client_hooks *hooks);
+
+/*! The data link to the attached worker, NULL while there is none. */
+struct aworker_ipc_link *aworker_client_link(void);
+/*! What the attached worker reported about cs7 instance \a cs7_id. \returns false if it is not attached or not its owner. */
+bool aworker_client_cs7_info(uint32_t cs7_id, struct aworker_ipc_cs7_entry *out);
+
+/*! Start the session client. \returns 0, or -errno (no A-worker configured, no canonical document). */
 int aworker_client_start(void *ctx);
-/*! At a planned stop: SESSION_CLOSE to the Supervisor, then the pool's links are closed (aworker_pool_stop()). */
+/*! At a planned stop: SESSION_CLOSE to the Supervisor, then the links are closed. */
 void aworker_client_stop(void);
-/*! 'show a-worker-pool' in supervisor mode: the session as this client sees it. */
+/*! 'show a-worker': the session and the worker as this client sees them. */
 void aworker_client_dump_vty(struct vty *vty);
 /*! The session's state name (DISCONNECTED, CONNECTING, OPENING, ACTIVE, STOPPED) and id (0: none). */
 const char *aworker_client_state(unsigned int *session_id);
 
-/*! 'a-worker-pool reset worker N' in supervisor mode (SUP 5.2): forwarded to the Supervisor as the operator's
- * RESET_WORKER, over a connection of its own; its result is logged. \returns 0 if the request is under way, -EBUSY if
- * one is already, -errno if the Supervisor cannot be reached. */
-int aworker_client_forward_reset(unsigned int idx);
+/*! 'a-worker reset': forwarded to the Supervisor as the operator's RESET_WORKER, over a connection of its own; its result is
+ * logged. \returns 0 if the request is under way, -EBUSY if one is already, -errno if the Supervisor cannot be reached. */
+int aworker_client_forward_reset(void);
 
 /*! Test only: what a configuration reject does instead of exit(1). */
 void aworker_client_set_fatal_cb(void (*cb)(const char *why));

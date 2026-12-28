@@ -1,0 +1,45 @@
+L1: starting
+  the worker saw: argv -T --log-level 5 --aworker-fd N --aworker-snapshot-fd N --aworker-incarnation N
+  with 300 more descriptors open here, it held: fds /memfd:bsc-aworker-0 (deleted),socket
+  stopped: it got GOODBYE and exited by itself, no signal
+  fork() fails: the start fails, nothing is left behind
+L2: a worker that breaks its link but does not end
+  taken down: SIGTERM, ignored; SIGKILL after the grace period
+  while it cannot be collected, it is reported as stuck and no other is started
+  once collected, it is replaced (start 2)
+  the event loop was never blocked
+  a crash: replaced (start 3)
+L3: the Supervisor is SIGKILLed
+  the worker ends with it
+  also when it dies before the child could ask for that: the child ends before exec
+L4: stopping
+  a worker that reports a detach just before and takes 400 ms to exit after GOODBYE is waited for, without a signal
+  a stopped one is SIGKILLed after its grace periods: the wait is bounded
+  a restart that is due is not made any more
+L5: failures a restart cannot fix
+  exit status 66: FAILED (config): exited with status 66: it cannot use its configuration snapshot (its own log says why)
+  it stays so until reset, which starts it once, from the snapshot (the file was changed meanwhile)
+  another cs7 instance: FAILED (ownership): it reports 1 cs7 instance(s), the first 5; configured is 'cs7-instance 0'
+L6: restart backoff ('restart-delay 1', 'restart-delay-max 5', 'stable-time 60')
+  1, 2, 4, 5, 5 s: no start 1 ms before, exactly one at the delay
+  READY for 59.999 s before the loss: goes on; for 60 s: starts over
+L7: 'max-restarts 3 window 100'
+  the loss that would be the third restart: FAILED (restart-limit): lost again after 2 restarts within 100 s (the first 3 s ago): restart 3 would reach 'max-restarts 3 ...
+  a reset forgets the restarts and the backoff
+  a restart counts for 100 s: after 99.999 s it still does, after 100 s it does not
+  'max-restarts 1': none at all
+L8: 'startup-timeout 30'
+  a worker that never reports its cs7 instance is lost at 30 s, not 1 ms earlier
+  its replacement, READY, is not timed out
+L9: worker ECHO ('echo-interval 1', 'echo-misses 3')
+  a healthy worker answers
+  a stall of the Supervisor itself is not counted against it
+  stopped: SUSPECT; continued: not any more, the same process
+  stopped for good: lost (liveness) after 3 to 4 intervals, killed, replaced
+L10: the executable is replaced while the Supervisor runs
+  a restarted worker is still the original image
+L11: the configuration snapshot
+  sealed; a restart reads all of it, though the file is gone
+  no memfd: the unlinked fallback file does
+  changed: no worker is started from it any more, FAILED (config)
+PASSED

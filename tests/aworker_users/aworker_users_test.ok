@@ -1,0 +1,41 @@
+T1: binding a user
+  before there is a worker: not ready, transmit gives -ENOTCONN
+  a duplicate, and a user of a cs7 instance the worker does not own, are refused; find() works
+  a session alone does not make the worker available
+  WORKER_UP and its handshake: USER_BIND, and the user is available; the worker's cs7 facts too
+T2: transmit operations
+  TX_UNITDATA: addresses and 20 octets of data
+  TX_CONN_REQ: conn_id 257, calling address present
+  TX_CONN_REQ without a calling address, empty data
+  TX_CONN_RESP: conn_id 259, responding address, 8 octets
+  TX_DATA: conn_id 260, 40 octets
+  TX_DISCONN: conn_id 261, cause 66
+  TX_DISCONN without a responding address
+T3: per-operation data limits
+  TX_UNITDATA: 1139 octets accepted, 1140 rejected with -EMSGSIZE
+  connection-oriented: 255 octets accepted, 256 rejected on all three operations
+  rejected transmit requests free their msgb: talloc blocks unchanged
+T4: SCU_UP and TX_FAILED
+  N-DATA.ind delivered to the user: conn_id 769, 6 octets
+  N-DISCONNECT.ind delivered, no user data
+  SCU_UP with an unknown user_ref is dropped, the link stays up
+  TX_FAILED NOT_EXECUTED reported to the A interface (conn_id 768)
+  TX_FAILED EXECUTED_ERROR reported with lib_rc -1 (delivery unknown)
+T5: losing the worker
+  its data link ends: the user is unavailable and cannot transmit
+  the WORKER_DOWN that follows changes nothing
+  its replacement: bound again, with a new user_ref
+  a record with the old user_ref reaches nobody
+  a USER_BIND from the worker closes the data link
+  a worker that owns another cs7 instance is not used
+  a refused bind leaves the user unusable and is not retried on that worker
+T6: the worker does not read
+  once the queue is full (-ENOSPC): the link closes, the user is unavailable once
+T7: losing the Supervisor
+  the session ends: the worker is unavailable
+  the client connects again: bound again
+talloc blocks after all that: unchanged
+T8: a planned stop
+  SESSION_CLOSE sent; the user is inert
+  and can be unbound
+PASSED

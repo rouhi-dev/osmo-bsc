@@ -1,4 +1,4 @@
-/* Tests of the real bsc-aworker executable (S2-3): options, configuration errors, and the pool it runs */
+/* Tests of the real bsc-aworker executable: options, configuration errors, and the worker it runs */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -21,7 +21,7 @@
  * free when the test starts: they never connect, and nothing outside the test is contacted. This process is a child
  * subreaper, so that the workers of a Supervisor it kills become its children and can be collected.
  *
- * O: options and the worker role's internal options (B4)
+ * O: options and the worker role's internal options
  * C: configuration errors of the Supervisor role (D-S1, D-S8)
  * L: the pool: start, workers' image and descriptors, restart from the original snapshot, restart limit, SIGTERM
  *    (GOODBYE, exit 0), SIGKILL of the Supervisor (no worker survives it), the executable replaced on disk */
@@ -336,9 +336,8 @@ static struct fdinfo fdinfo(pid_t pid, const char *path)
  * The configuration and the Supervisor's log
  ***********************************************************************/
 
-/* An inline pool of two workers. pc: the BSC point codes are 0.23.<pc> and 0.23.<pc+1>; pool: extra 'a-worker-pool'
- * lines. */
-static void write_cfg(const char *p, unsigned int pc, const char *pool)
+/* An A-worker of cs7 instance 0, point code 0.23.<pc>, with a session socket. extra: more 'a-worker' lines. */
+static void write_cfg(const char *p, unsigned int pc, const char *extra)
 {
 	char text[4096];
 
@@ -360,17 +359,9 @@ static void write_cfg(const char *p, unsigned int pc, const char *pool)
 		 "  local-ip 127.0.0.1\n"
 		 "  role asp\n"
 		 "  transport-role client\n"
-		 "cs7 instance 1\n"
-		 " point-code 0.23.%u\n"
-		 " asp asp-w1 %u 0 m3ua tcp\n"
-		 "  remote-ip 127.0.0.1\n"
-		 "  local-ip 127.0.0.1\n"
-		 "  role asp\n"
-		 "  transport-role client\n"
-		 "a-worker-pool\n"
-		 " workers 2\n"
-		 " worker 0 cs7-instance 0\n"
-		 " worker 1 cs7-instance 1\n"
+		 "a-worker\n"
+		 " cs7-instance 0\n"
+		 " supervisor-socket %s/s.sock\n"
 		 " startup-timeout 20\n"
 		 " restart-delay 1\n"
 		 " restart-delay-max 1\n"
@@ -379,25 +370,24 @@ static void write_cfg(const char *p, unsigned int pc, const char *pool)
 		 " network country code 001\n"
 		 " mobile network code 01\n"
 		 "%s",
-		 pc, g_port, pc + 1, g_port, pool ? pool : "", g_extra_cfg);
+		 pc, g_port, g_dir, extra ? extra : "", g_extra_cfg);
 	write_path(p, text);
 }
 
-/* The pid of the process of worker idx that is READY ("owns cs7 instance"), the newest one after the first 'after'
+/* The pid of the worker process that is READY, the newest one after the first 'after'
  * octets of log; 0 if none. */
-static pid_t ready_pid(const char *log, unsigned int idx, size_t after, unsigned int *pc)
+static pid_t ready_pid(const char *log, size_t after, unsigned int *pc)
 {
 	const char *s = slurp(log), *at;
-	char needle[64];
+	static const char needle[] = "aworker (pid ";
 	pid_t pid = 0;
 
-	snprintf(needle, sizeof(needle), "aworker %u (pid ", idx);
 	if (after > strlen(s))
 		return 0;
 	for (at = strstr(s + after, needle); at; at = strstr(at + 1, needle)) {
 		int p;
 		unsigned int c, v;
-		if (sscanf(at + strlen(needle), "%d): owns cs7 instance %u: point-code %u", &p, &c, &v) == 3) {
+		if (sscanf(at + strlen(needle), "%d): READY: owns cs7 instance %u, point-code %u", &p, &c, &v) == 3) {
 			pid = p;
 			if (pc)
 				*pc = v;
@@ -406,12 +396,12 @@ static pid_t ready_pid(const char *log, unsigned int idx, size_t after, unsigned
 	return pid;
 }
 
-static pid_t wait_ready(const char *log, unsigned int idx, size_t after, unsigned int *pc, unsigned int ms)
+static pid_t wait_ready(const char *log, size_t after, unsigned int *pc, unsigned int ms)
 {
 	unsigned long end = now_ms() + ms;
 	pid_t pid;
 
-	while (!(pid = ready_pid(log, idx, after, pc)) && now_ms() < end)
+	while (!(pid = ready_pid(log, after, pc)) && now_ms() < end)
 		sleep_ms(20);
 	return pid;
 }
@@ -451,7 +441,7 @@ static void part_o(void)
 	const char *out;
 	int rc;
 
-	printf("O: options; the worker role's internal options (B4)\n");
+	printf("O: options; the worker role's internal options\n");
 	rc = run((const char *[]){ "--help", NULL }, &out);
 	printf("  --help: exit %d; lists -c: %s; mentions a worker option: %s\n", rc,
 	       strstr(out, "-c --config-file") ? "yes" : "NO", strstr(out, "aworker-") ? "YES" : "no");
@@ -460,26 +450,15 @@ static void part_o(void)
 	expect_run("an unknown option", (const char *[]){ "--no-such-option", NULL }, 2, "invalid option");
 	expect_run("an argument that is not an option", (const char *[]){ "extra", NULL }, 2, "unexpected argument");
 	expect_run("--aworker-fd alone", (const char *[]){ "--aworker-fd", "900", NULL }, 2,
-		   "needs --aworker-fd, --aworker-index and --aworker-snapshot-fd");
-	expect_run("--aworker-config (osmo-bsc's file form)", (const char *[]){ "--aworker-fd", "900",
-		   "--aworker-index", "0", "--aworker-config", "/nonexistent", NULL }, 2,
-		   "--aworker-config is not supported");
-	expect_run("the same descriptor twice", (const char *[]){ "--aworker-fd", "900", "--aworker-index", "0",
-		   "--aworker-snapshot-fd", "900", NULL }, 2, "must differ from --aworker-fd");
-	expect_run("descriptor 2", (const char *[]){ "--aworker-fd", "900", "--aworker-index", "0",
-		   "--aworker-snapshot-fd", "2", NULL }, 2, "needs a file descriptor above 2");
-	expect_run("--aworker-index '+1'", (const char *[]){ "--aworker-fd", "900", "--aworker-index", "+1",
-		   "--aworker-snapshot-fd", "901", NULL }, 2, "worker index from 0 to 15");
-	expect_run("--aworker-index 16", (const char *[]){ "--aworker-fd", "900", "--aworker-index", "16",
-		   "--aworker-snapshot-fd", "901", NULL }, 2, "worker index from 0 to 15");
-	expect_run("-c with the worker role", (const char *[]){ "-c", "x.cfg", "--aworker-fd", "900", "--aworker-index",
-		   "0", "--aworker-snapshot-fd", "901", NULL }, 2, "cannot be combined with the worker role");
-	expect_run("--aworker-incarnation 0", (const char *[]){ "--aworker-fd", "900", "--aworker-index", "0",
-		   "--aworker-snapshot-fd", "901", "--aworker-incarnation", "0", NULL }, 2, "needs a number from 1");
-	expect_run("--aworker-incarnation 'x'", (const char *[]){ "--aworker-fd", "900", "--aworker-index", "0",
-		   "--aworker-snapshot-fd", "901", "--aworker-incarnation", "x", NULL }, 2, "needs a number from 1");
+		   "needs --aworker-fd, --aworker-snapshot-fd and --aworker-incarnation");
+	expect_run("the same descriptor twice", (const char *[]){ "--aworker-fd", "900", "--aworker-snapshot-fd", "900", "--aworker-incarnation", "1", NULL }, 2, "must differ from --aworker-fd");
+	expect_run("descriptor 2", (const char *[]){ "--aworker-fd", "900", "--aworker-snapshot-fd", "2", "--aworker-incarnation", "1", NULL }, 2, "needs a file descriptor above 2");
+	expect_run("-c with the worker role", (const char *[]){ "-c", "x.cfg", "--aworker-fd", "900",
+		   "--aworker-snapshot-fd", "901", "--aworker-incarnation", "1", NULL }, 2, "cannot be combined with the worker role");
+	expect_run("--aworker-incarnation 0", (const char *[]){ "--aworker-fd", "900", "--aworker-snapshot-fd", "901", "--aworker-incarnation", "0", NULL }, 2, "needs a number from 1");
+	expect_run("--aworker-incarnation 'x'", (const char *[]){ "--aworker-fd", "900", "--aworker-snapshot-fd", "901", "--aworker-incarnation", "x", NULL }, 2, "needs a number from 1");
 	expect_run("valid worker options, snapshot descriptor not open", (const char *[]){ "--aworker-fd", "900",
-		   "--aworker-index", "1", "--aworker-snapshot-fd", "901", NULL }, 66, "configuration snapshot refused");
+		   "--aworker-snapshot-fd", "901", "--aworker-incarnation", "1", NULL }, 66, "configuration snapshot refused");
 }
 
 /***********************************************************************
@@ -488,7 +467,7 @@ static void part_o(void)
 
 static void part_c(void)
 {
-	char cfg[300], empty[300], text[4096];
+	char cfg[300], empty[300];
 
 	printf("C: configuration errors of the Supervisor role (exit 1)\n");
 	path_of(cfg, sizeof(cfg), "c.cfg");
@@ -509,28 +488,23 @@ static void part_c(void)
 		       strstr(out, "osmo-bsc.cfg: cannot read it") ? "names osmo-bsc.cfg" : "(NOT the expected message)");
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1 && strstr(out, "osmo-bsc.cfg: cannot read it"));
 	}
-	snprintf(text, sizeof(text), "a-worker-pool\n workers 1\n worker 0 config-file /etc/w0.cfg\n");
-	write_path(cfg, text);
-	expect_run("the file form", (const char *[]){ "-c", cfg, NULL }, 1, "accepts only the inline form");
-	write_cfg(cfg, 3, " on-worker-failure shutdown\n");
-	expect_run("'on-worker-failure shutdown' (D-S8)", (const char *[]){ "-c", cfg, NULL }, 1, "(D-S8)");
 	write_path(cfg, "log stderr\n logging level set-all notice\nnetwork\n network country code 001\n");
-	expect_run("no 'a-worker-pool'", (const char *[]){ "-c", cfg, NULL }, 1, "configures no A-worker pool");
+	expect_run("no 'a-worker'", (const char *[]){ "-c", cfg, NULL }, 1, "configures no A-worker");
 }
 
 /***********************************************************************
- * L: the pool
+ * L: the worker
  ***********************************************************************/
 
 struct sup {
 	pid_t pid;
 	char log[300];
 	char cfg[300];
-	pid_t w[2];
-	unsigned int pc[2];
+	pid_t w;
+	unsigned int pc;
 };
 
-static bool sup_start(struct sup *s, const char *tag, const char *pool, const char *bin)
+static bool sup_start(struct sup *s, const char *tag, const char *extra, const char *bin)
 {
 	const char *saved = g_bin;
 
@@ -538,57 +512,48 @@ static bool sup_start(struct sup *s, const char *tag, const char *pool, const ch
 	snprintf(s->log, sizeof(s->log), "%s/%s.log", g_dir, tag);
 	snprintf(s->cfg, sizeof(s->cfg), "%s/%s.cfg", g_dir, tag);
 	unlink(s->log);
-	write_cfg(s->cfg, 3, pool);
+	write_cfg(s->cfg, 3, extra);
 	if (bin)
 		g_bin = bin;
 	s->pid = start((const char *[]){ "-c", s->cfg, NULL }, s->log, NULL);
 	g_bin = saved;
-	s->w[0] = wait_ready(s->log, 0, 0, &s->pc[0], 20000);
-	s->w[1] = wait_ready(s->log, 1, 0, &s->pc[1], 20000);
-	if (!s->w[0] || !s->w[1])
-		printf("  (workers not READY; log: %s)\n", slurp(s->log));
-	return s->w[0] && s->w[1];
+	s->w = wait_ready(s->log, 0, &s->pc, 20000);
+	if (!s->w)
+		printf("  (worker not READY; log: %s)\n", slurp(s->log));
+	return s->w != 0;
 }
 
-/* SIGTERM: GOODBYE to every worker, which exits 0 by itself; then the Supervisor exits 0. */
+/* SIGTERM: GOODBYE to the worker, which exits 0 by itself; then the Supervisor exits 0. */
 static void sup_stop(struct sup *s, bool report)
 {
-	int status, i;
-	pid_t w[2] = { ready_pid(s->log, 0, 0, NULL), ready_pid(s->log, 1, 0, NULL) };
+	int status;
 	char text[64];
-	bool goodbye = true;
 
+	snprintf(text, sizeof(text), "(pid %d): exited with status 0", (int)s->w);
 	kill(s->pid, SIGTERM);
 	status = wait_end(s->pid, 20000);
-	for (i = 0; i < 2; i++) {
-		snprintf(text, sizeof(text), "(pid %d): exited with status 0", (int)w[i]);
-		goodbye &= w[i] && wait_log(s->log, text, 2000);
-	}
 	CHECK(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-	CHECK(goodbye);
-	CHECK(!alive(w[0]) && !alive(w[1]));
+	CHECK(wait_log(s->log, text, 2000) && !strstr(slurp(s->log), "SIGTERM sent"));
+	CHECK(!alive(s->w));
 	if (report)
-		printf("  SIGTERM: both workers got GOODBYE and exited 0 by themselves; the Supervisor exited 0\n");
+		printf("  SIGTERM: the worker got GOODBYE and exited 0 by itself; the Supervisor exited 0\n");
 }
 
-/* How often text names osmo-bsc, not counting it inside a path: lines logged before a worker applied its logging
- * configuration show the source file name, and the Supervisor logs the executable's path; a build directory may be
- * called anything with 'osmo-bsc' in it. */
+/* How often text names osmo-bsc, not counting it inside a path. */
 static unsigned int names_osmo_bsc(const char *text)
 {
 	unsigned int n = 0;
 	const char *at;
 
 	for (at = strstr(text, "osmo-bsc"); at; at = strstr(at + 1, "osmo-bsc")) {
-		/* the word it stands in (up to blanks or quotes): one with a '/' is a path, wherever in it the name is */
+		/* the word it stands in (up to blanks or quotes): one with a '/' is a path */
 		const char *b = at, *e = at;
 		while (b > text && !strchr(" \t\n'", b[-1]))
 			b--;
 		while (*e && !strchr(" \t\n'", *e))
 			e++;
-		if (memchr(b, '/', e - b))
-			continue;
-		n++;
+		if (!memchr(b, '/', e - b))
+			n++;
 	}
 	return n;
 }
@@ -597,180 +562,69 @@ static void part_l(void)
 {
 	struct sup s;
 	struct fdinfo fi;
-	char moved[sizeof(((struct sup *)0)->cfg) + 8], text[128];
-	unsigned int pc, i;
-	int ino, wd_file, wd_dir;
-	pid_t w1, w0;
+	char text[128], shared[300], extra[512];
+	const char *l;
+	pid_t w;
 	size_t mark;
-	bool ok;
 
-	printf("L: the pool run by the Supervisor\n");
-
-	/* L1: start */
+	printf("L: the worker run by the Supervisor (its life cycle: aworker_life)\n");
 	CHECK(sup_start(&s, "l1", NULL, NULL));
-	ok = true;
-	for (i = 0; i < 2; i++) {
-		ok &= ppid_of(s.w[i]) == s.pid;
-		ok &= same_image(s.w[i], s.pid);
-		ok &= strstr(cmdline(s.w[i]), "--aworker-snapshot-fd") && !strstr(cmdline(s.w[i]), "--aworker-config")
-		      && !strstr(cmdline(s.w[i]), " -c ");
-	}
-	CHECK(ok);
-	printf("  both workers READY: children of the Supervisor, its own image, started with --aworker-fd,"
-	       " --aworker-index and --aworker-snapshot-fd\n");
+	CHECK(ppid_of(s.w) == s.pid && same_image(s.w, s.pid) && s.pc == 187);
+	CHECK(strstr(cmdline(s.w), "--aworker-snapshot-fd") && !strstr(cmdline(s.w), " -c "));
+	printf("  READY: a child of the Supervisor, its own image\n");
 	fi = fdinfo(s.pid, s.cfg);
-	CHECK(fi.memfd[0] == 1 && fi.memfd[1] == 1 && fi.fallback == 0 && fi.path_links == 0);
-	CHECK(fi.inet_sockets == 0 && fi.inet_listen == 0);
-	printf("  the Supervisor holds the two sealed snapshots and not the file; it has no network socket at all (no"
-	       " VTY, CTRL or other server)\n");
-	for (i = 0; i < 2; i++) {
-		fi = fdinfo(s.w[i], s.cfg);
-		CHECK(!fi.memfd[0] && !fi.memfd[1] && !fi.fallback && !fi.path_links && !fi.inet_listen);
-	}
-	printf("  a running worker holds no snapshot and not the file\n");
-	CHECK(strstr(slurp(s.log), "A-worker starting: pid") != NULL);
-
-	/* B5: the Supervisor's lines and the workers' lines say who wrote them; nothing says osmo-bsc. */
-	{
-		const char *l = slurp(s.log);
-		ok = strstr(l, "aworker-supervisor: A-worker pool started: 2 worker(s)")
-		     && strstr(l, "aworker-supervisor: aworker 0 (pid ") && strstr(l, "aworker-supervisor: aworker 1 (pid ")
-		     && strstr(l, "aworker 0 inc 1: A-worker starting: pid ") && strstr(l, "aworker 1 inc 1: A-worker starting: pid ")
-		     && strstr(l, "ident 'bsc-aworker')") && names_osmo_bsc(l) == 0;
-		CHECK(ok);
-		if (!ok)
-			printf("    log: %s\n", l);
-	}
-	printf("  log lines: the Supervisor's begin 'aworker-supervisor: ', a worker's 'aworker <N> inc <start>: '; the"
-	       " IPC peer is 'bsc-aworker'; no line names osmo-bsc\n");
-
-	/* L2: the file moved away and another one put in its place: a restarted worker reads the original snapshot,
-	 * and nobody opens the file. */
-	ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-	CHECK(ino >= 0);
-	wd_file = inotify_add_watch(ino, s.cfg, IN_OPEN | IN_ACCESS);
-	wd_dir = inotify_add_watch(ino, g_dir, IN_OPEN | IN_ACCESS);
-	CHECK(wd_file >= 0 && wd_dir >= 0);
-	snprintf(moved, sizeof(moved), "%s.moved", s.cfg);
-	CHECK(rename(s.cfg, moved) == 0);
-	write_cfg(s.cfg, 13, NULL);
-	sleep_ms(100);
-	{	/* drop the test's own events (writing the new file) */
-		char ev[4096];
-		while (read(ino, ev, sizeof(ev)) > 0)
-			;
-	}
-	w0 = s.w[0];
-	mark = strlen(slurp(s.log));
-	kill(s.w[1], SIGKILL);
-	w1 = wait_ready(s.log, 1, mark, &pc, 20000);
-	CHECK(w1 && w1 != s.w[1] && pc == s.pc[1]);
-	CHECK(ready_pid(s.log, 0, 0, NULL) == w0 && alive(w0));
-	CHECK(strstr(slurp(s.log) + mark, "aworker 1 inc 2: A-worker starting: pid ") != NULL);
-	{
-		char ev[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-		ssize_t n = read(ino, ev, sizeof(ev));
-		bool opened = false;
-		ssize_t off = 0;
-		while (n > 0 && off < n) {
-			struct inotify_event *e = (struct inotify_event *)(ev + off);
-			if (e->wd == wd_file || (e->len && strstr(e->name, ".cfg")))
-				opened = true;
-			off += sizeof(*e) + e->len;
-		}
-		CHECK(!opened);
-	}
-	close(ino);
-	printf("  the file moved away, another put in its place, worker 1 SIGKILLed: its new process READY with the"
-	       " original point code; nothing opened the file; worker 0 untouched\n");
-	s.w[1] = w1;
-
-	/* L3: SIGTERM */
+	CHECK(fi.memfd[0] == 1 && fi.fallback == 0 && fi.path_links == 0 && fi.inet_sockets == 0);
+	printf("  the Supervisor holds the sealed snapshot and not the file; it has no network socket at all (no VTY, CTRL or"
+	       " other server)\n");
+	fi = fdinfo(s.w, s.cfg);
+	CHECK(!fi.memfd[0] && !fi.fallback && !fi.path_links && !fi.inet_listen);
+	printf("  the running worker holds no snapshot and not the file\n");
+	l = slurp(s.log);
+	CHECK(strstr(l, "aworker-supervisor: aworker (pid ") && strstr(l, "aworker inc 1: A-worker starting: pid ")
+	      && strstr(l, "ident 'bsc-aworker')") && names_osmo_bsc(l) == 0);
+	printf("  log lines: the Supervisor's begin 'aworker-supervisor: ', the worker's 'aworker inc <start>: '; the IPC peer"
+	       " is 'bsc-aworker'; no line names osmo-bsc\n");
+	mark = strlen(l);
+	kill(s.w, SIGKILL);
+	w = wait_ready(s.log, mark, NULL, 20000);
+	CHECK(w && w != s.w && strstr(slurp(s.log) + mark, "aworker inc 2: A-worker starting: pid "));
+	printf("  SIGKILLed: replaced\n");
+	s.w = w;
 	sup_stop(&s, true);
 
-	/* L4: the restart limit: 'max-restarts 2 window 300' -- the second loss within 300 s makes worker 1 FAILED. */
-	CHECK(sup_start(&s, "l4", " max-restarts 2 window 300\n", NULL));
-	w0 = s.w[0];
-	mark = strlen(slurp(s.log));
-	kill(s.w[1], SIGKILL);
-	w1 = wait_ready(s.log, 1, mark, NULL, 20000);
-	CHECK(w1 && w1 != s.w[1]);
-	kill(w1, SIGKILL);
-	snprintf(text, sizeof(text), "aworker 1 (pid %d): FAILED (restart-limit)", (int)w1);
+	CHECK(sup_start(&s, "l4", " max-restarts 1 window 300\n", NULL));
+	kill(s.w, SIGKILL);
+	snprintf(text, sizeof(text), "aworker (pid %d): FAILED (restart-limit)", (int)s.w);
 	CHECK(wait_log(s.log, text, 20000));
-	/* There is no reset command in the Supervisor yet (operator channel: S2-5): the message must not offer one. */
-	CHECK(strstr(slurp(s.log), "Fix the cause, then restart bsc-aworker.") != NULL);
-	CHECK(strstr(slurp(s.log), "a-worker-pool reset worker") == NULL);
-	sleep_ms(1500);
-	CHECK(ready_pid(s.log, 1, 0, NULL) == w1 && !alive(w1));
-	CHECK(ready_pid(s.log, 0, 0, NULL) == w0 && alive(w0));
-	printf("  'max-restarts 2 window 300': worker 1 lost twice is FAILED (restart-limit) and not restarted; worker"
-	       " 0 untouched; the message says to restart bsc-aworker (no reset command)\n");
+	snprintf(text, sizeof(text), "Fix the cause, then 'bsc-aworker --control %.60s/s.sock reset-worker'.", g_dir);
+	CHECK(strstr(slurp(s.log), text));
+	printf("  FAILED: the message names the command that resets it\n");
 	kill(s.pid, SIGTERM);
 	{
 		int status = wait_end(s.pid, 20000);
 		CHECK(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-		CHECK(!alive(w0));
 	}
-	printf("  SIGTERM with a FAILED worker: exit 0, worker 0 gone\n");
+	printf("  SIGTERM with a FAILED worker: exit 0\n");
 
-	/* L5: SIGKILL of the Supervisor: no worker survives it (PR_SET_PDEATHSIG). */
 	CHECK(sup_start(&s, "l5", NULL, NULL));
 	kill(s.pid, SIGKILL);
 	CHECK(wait_end(s.pid, 5000) != -1);
-	CHECK(wait_gone(s.w[0], 5000) && wait_gone(s.w[1], 5000));
-	printf("  the Supervisor SIGKILLed: both workers end with it\n");
+	CHECK(wait_gone(s.w, 5000));
+	printf("  the Supervisor SIGKILLed: the worker ends with it\n");
 
-	/* L6: the executable replaced on disk while the Supervisor runs: a restarted worker is still its image. */
-	{
-		char copy[300], cmd[700];
-		struct stat before;
-
-		path_of(copy, sizeof(copy), "bsc-aworker-copy");
-		snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", g_bin, copy);
-		CHECK(system(cmd) == 0);
-		CHECK(stat(copy, &before) == 0);
-		CHECK(sup_start(&s, "l6", NULL, copy));
-		CHECK(unlink(copy) == 0);
-		write_path(copy, "#!/bin/sh\nexit 3\n");
-		chmod(copy, 0700);
-		mark = strlen(slurp(s.log));
-		kill(s.w[0], SIGKILL);
-		w0 = wait_ready(s.log, 0, mark, NULL, 20000);
-		CHECK(w0 && w0 != s.w[0] && same_image(w0, s.pid));
-		{
-			char pe[64];
-			struct stat now;
-			snprintf(pe, sizeof(pe), "/proc/%d/exe", (int)w0);
-			CHECK(stat(pe, &now) == 0 && now.st_ino == before.st_ino);
-		}
-		printf("  the executable replaced on disk: worker 0's new process runs the image the Supervisor was started"
-		       " from\n");
-		s.w[0] = w0;
-		sup_stop(&s, false);
-	}
-
-	/* L7: D-S10 (B2): the Supervisor keeps its 'log file' target; workers do not open it and log to stderr. */
-	{
-		char shared[300], extra[512];
-		const char *f;
-
-		path_of(shared, sizeof(shared), "shared.log");
-		snprintf(extra, sizeof(extra), "log file %s\n logging filter all 1\n logging color 0\n"
-			 " logging print category 1\n logging print file 0\n logging level set-all notice\n logging level aworker info\n", shared);
-		g_extra_cfg = extra;
-		CHECK(sup_start(&s, "l7", NULL, NULL));
-		g_extra_cfg = "";
-		CHECK(fdinfo(s.pid, shared).path_links == 1);
-		CHECK(fdinfo(s.w[0], shared).path_links == 0 && fdinfo(s.w[1], shared).path_links == 0);
-		f = slurp(shared);
-		CHECK(strstr(f, "aworker-supervisor: A-worker pool started") && strstr(f, "aworker-supervisor: aworker 1 (pid ")
-		      && !strstr(f, "A-worker starting"));
-		CHECK(strstr(slurp(s.log), "aworker 0 inc 1: A-worker starting") != NULL);
-		printf("  'log file' configured: the Supervisor writes its lines there; its workers hold no descriptor of it"
-		       " and their lines are on stderr only\n");
-		sup_stop(&s, false);
-	}
+	path_of(shared, sizeof(shared), "shared.log");
+	snprintf(extra, sizeof(extra), "log file %s\n logging filter all 1\n logging color 0\n"
+		 " logging print category 1\n logging print file 0\n logging level set-all notice\n logging level aworker info\n", shared);
+	g_extra_cfg = extra;
+	CHECK(sup_start(&s, "l7", NULL, NULL));
+	g_extra_cfg = "";
+	CHECK(fdinfo(s.pid, shared).path_links == 1 && fdinfo(s.w, shared).path_links == 0);
+	l = slurp(shared);
+	CHECK(strstr(l, "aworker-supervisor: aworker (pid ") && !strstr(l, "A-worker starting"));
+	CHECK(strstr(slurp(s.log), "aworker inc 1: A-worker starting") != NULL);
+	printf("  'log file' configured: the Supervisor writes its lines there; the worker holds no descriptor of it and its"
+	       " lines are on stderr only\n");
+	sup_stop(&s, false);
 }
 
 int main(int argc, char **argv)

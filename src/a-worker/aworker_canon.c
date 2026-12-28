@@ -1,4 +1,4 @@
-/* A-worker: the canonical configuration document (decision CD-1, D-S5; see aworker_canon.h) */
+/* A-worker: the canonical configuration document (see aworker_canon.h) */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -28,8 +28,9 @@
 #include <osmocom/vty/vector.h>
 
 #include <osmocom/bsc/aworker_canon.h>
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_cfg_view.h>
-#include <osmocom/bsc/aworker_pool.h>
+
 
 struct doc {
 	char *buf;
@@ -67,8 +68,8 @@ static void add(struct doc *d, const char *fmt, ...)
 		doc_fail(d, "the canonical document would be larger than its limit");
 }
 
-/* One command line of a C part: "C <worker> <depth> <tokens>". */
-static void add_cmd(struct doc *d, unsigned int worker, const struct aworker_cfg_line *l, unsigned int lineno)
+/* One command line of the C part: "C <depth> <tokens>". */
+static void add_cmd(struct doc *d, const struct aworker_cfg_line *l, unsigned int lineno)
 {
 	vector v = NULL;
 	unsigned int i;
@@ -89,7 +90,7 @@ static void add_cmd(struct doc *d, unsigned int worker, const struct aworker_cfg
 		doc_fail(d, why);
 		return;
 	}
-	add(d, "C %u %u", worker, l->depth);
+	add(d, "C %u", l->depth);
 	for (i = 0; i < vector_active(v); i++) {
 		const char *tok = vector_slot(v, i);
 		if (!tok)
@@ -103,11 +104,11 @@ static void add_cmd(struct doc *d, unsigned int worker, const struct aworker_cfg
 		doc_fail(d, "a command line without tokens");
 }
 
-char *aworker_canon_build(void *ctx, const struct aworker_pool_cfg *cfg, const struct aworker_cfg_model *m, size_t *len,
+char *aworker_canon_build(void *ctx, const struct aworker_cfg *cfg, const struct aworker_cfg_model *m, size_t *len,
 			  char *why, size_t why_len)
 {
 	struct doc d = { .why = why, .why_len = why_len };
-	unsigned int i, j;
+	unsigned int i;
 
 	if (why_len)
 		why[0] = '\0';
@@ -121,38 +122,24 @@ char *aworker_canon_build(void *ctx, const struct aworker_pool_cfg *cfg, const s
 	add(&d, "%s %u\n", AWORKER_CANON_HEADER, AWORKER_CANON_VERSION);
 
 	/* P: effective values, defaults explicit, fixed order. */
-	add(&d, "P mode %s\n", get_value_string(aworker_pool_mode_names, cfg->mode));
-	add(&d, "P workers %u\n", cfg->num_workers);
-	for (i = 0; i < cfg->num_workers && i < AWORKER_POOL_MAX_WORKERS; i++) {
-		if (cfg->cfg_file[i] || !cfg->has_cs7_instance[i]) {
-			char w[96];
-			snprintf(w, sizeof(w), "worker %u does not use the inline form ('worker %u cs7-instance <N>')", i, i);
-			doc_fail(&d, w);
-			break;
-		}
-		add(&d, "P worker %u cs7-instance %u\n", i, cfg->cs7_instance[i]);
-	}
+	add(&d, "P cs7-instance %u\n", cfg->cs7_instance);
 	add(&d, "P supervisor-socket %s\n", cfg->supervisor_socket ? cfg->supervisor_socket : "none");
 	add(&d, "P startup-timeout %u\n", cfg->startup_timeout);
 	add(&d, "P restart-delay %u\n", cfg->restart_delay);
 	add(&d, "P restart-delay-max %u\n", cfg->restart_delay_max);
 	add(&d, "P stable-time %u\n", cfg->stable_time);
 	add(&d, "P max-restarts %u window %u\n", cfg->max_restarts, cfg->restart_window);
-	add(&d, "P on-worker-failure %s\n", get_value_string(aworker_failure_policy_names, cfg->on_failure));
 	add(&d, "P echo-interval %u\n", cfg->echo_interval);
 	add(&d, "P echo-misses %u\n", cfg->echo_misses);
 	add(&d, "P session-echo-interval %u\n", cfg->session_echo_interval);
 	add(&d, "P session-echo-misses %u\n", cfg->session_echo_misses);
 	add(&d, "P detach-release-timeout-ms %u\n", cfg->detach_release_timeout_ms);
 
-	/* C: each worker's cs7 subtree(s), in file order. */
-	for (i = 0; i < cfg->num_workers && i < AWORKER_POOL_MAX_WORKERS && !d.err; i++) {
-		for (j = 0; j < m->num_lines; j++) {
-			const struct aworker_cfg_line *l = &m->line[j];
-			if (!l->command || l->sec != AWORKER_CFG_SEC_CS7 || l->cs7_id != (int)cfg->cs7_instance[i])
-				continue;
-			add_cmd(&d, i, l, j + 1);
-		}
+	/* C: the worker's cs7 subtree, in file order. */
+	for (i = 0; i < m->num_lines && !d.err; i++) {
+		const struct aworker_cfg_line *l = &m->line[i];
+		if (l->command && l->sec == AWORKER_CFG_SEC_CS7 && l->cs7_id == (int)cfg->cs7_instance)
+			add_cmd(&d, l, i + 1);
 	}
 
 	if (d.err) {
@@ -177,26 +164,21 @@ static const char *next_line(const char *buf, size_t blen, size_t *pos, size_t *
 	return s;
 }
 
-/* Where a line belongs, as a rank in document order: H 0, P 1, C 2 + worker. */
+/* Where a line belongs, as a rank in document order: H 0, P 1, C 2. */
 static unsigned int line_rank(const char *l, size_t len)
 {
-	unsigned int w = 0;
-
-	if (len > 2 && l[0] == 'C' && l[1] == ' ') {
-		for (l += 2, len -= 2; len && *l >= '0' && *l <= '9' && w < 1000; l++, len--)
-			w = w * 10 + (*l - '0');
-		return 2 + w;
-	}
-	if (len > 2 && l[0] == 'P' && l[1] == ' ')
-		return 1;
+	if (len > 2 && l[1] == ' ')
+		return l[0] == 'C' ? 2 : l[0] == 'P' ? 1 : 0;
 	return 0;
 }
 
 static void describe(char *why, size_t why_len, unsigned int lineno, const char *a, size_t alen, const char *b,
 		     size_t blen)
 {
+	static const char *const parts[] = {
+		"part H (representation version)", "part P (a-worker)", "part C (the worker's cs7 configuration)",
+	};
 	unsigned int rank;
-	char part[48];
 
 	if (!why_len)
 		return;
@@ -206,13 +188,7 @@ static void describe(char *why, size_t why_len, unsigned int lineno, const char 
 		rank = OSMO_MIN(line_rank(a, alen), line_rank(b, blen));
 	else
 		rank = a ? line_rank(a, alen) : line_rank(b, blen);
-	if (rank >= 2)
-		snprintf(part, sizeof(part), "part C (cs7 configuration of worker %u)", rank - 2);
-	else if (rank == 1)
-		snprintf(part, sizeof(part), "part P (a-worker-pool)");
-	else
-		snprintf(part, sizeof(part), "part H (representation version)");
-	snprintf(why, why_len, "line %u, %s: ours '%.*s', theirs '%.*s'", lineno, part,
+	snprintf(why, why_len, "line %u, %s: ours '%.*s', theirs '%.*s'", lineno, parts[rank],
 		 a ? (int)OSMO_MIN(alen, 200) : 9, a ? a : "<missing>", b ? (int)OSMO_MIN(blen, 200) : 9,
 		 b ? b : "<missing>");
 }

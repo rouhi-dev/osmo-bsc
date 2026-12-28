@@ -1,4 +1,4 @@
-inline form: every write refused
+with an A-worker: every write refused
   parsed as the BSC view; VTY config file: the file read; refusal: yes
   VTY 'write file <other path>': refused, saying why
   VTY 'write file <osmo-bsc.cfg>': refused, saying why
@@ -11,76 +11,42 @@ inline form: every write refused
   CTRL 'SET write-config-file <other path>': refused, saying why
   CTRL 'SET write-config-file <osmo-bsc.cfg>': refused, saying why
   osmo-bsc.cfg unchanged: yes; no .sav: yes; no other file written: yes
-inline form, BSC view does not parse: refused all the same
+with an A-worker, the BSC view does not parse: refused all the same
   parse refused; refusal: yes
-no pool: writes as before
-  no pool: VTY config file: the file read; refusal: no
+no A-worker: writes as before
+  no A-worker: VTY config file: the file read; refusal: no
   VTY 'write': saved
   VTY 'write file <other path>': saved
   CTRL 'SET write-config-file <other path>': OK
   CTRL 'SET write-config-file overwrite': OK
-file form: writes as before
-  file form: VTY config file: the file read; refusal: no
+a section without 'cs7-instance' is no A-worker, and is written back
+  every key set: VTY config file: the file read; refusal: no
   VTY 'write': saved
   VTY 'write file <other path>': saved
   CTRL 'SET write-config-file <other path>': OK
   CTRL 'SET write-config-file overwrite': OK
-  written, the keys of S2-5 at their defaults:
-a-worker-pool
- workers 1
- worker 0 config-file /nonexistent/worker0.cfg
-file form with the S2-5 keys set: they are written back
-  file form with the S2-5 keys set: VTY config file: the file read; refusal: no
-  VTY 'write': saved
-  VTY 'write file <other path>': saved
-  CTRL 'SET write-config-file <other path>': OK
-  CTRL 'SET write-config-file overwrite': OK
-  written, the keys of S2-5 set:
-a-worker-pool
- workers 1
- worker 0 config-file /nonexistent/worker0.cfg
+  written:
+a-worker
+ startup-timeout 61
+ restart-delay 6
+ restart-delay-max 62
+ stable-time 63
+ max-restarts 4 window 64
+ echo-interval 7
+ echo-misses 8
  supervisor-socket /run/osmocom/bsc-aworker.sock
- session-echo-interval 7
- session-echo-misses 9
-only supervisor-socket: the section is written
-  no workers, only supervisor-socket: VTY config file: the file read; refusal: no
-  VTY 'write': saved
-  VTY 'write file <other path>': saved
-  CTRL 'SET write-config-file <other path>': OK
-  CTRL 'SET write-config-file overwrite': OK
-  written, only supervisor-socket set:
-a-worker-pool
- workers 0
- supervisor-socket /run/osmocom/bsc-aworker.sock
-detach-release-timeout-ms: not written after 'no'
-  the release window set, then removed: VTY config file: the file read; refusal: no
-  VTY 'write': saved
-  VTY 'write file <other path>': saved
-  CTRL 'SET write-config-file <other path>': OK
-  CTRL 'SET write-config-file overwrite': OK
-  written, detach-release-timeout-ms removed again:
-a-worker-pool
- workers 0
- session-echo-misses 4
-detach-release-timeout-ms 0: written (configured)
-  the release window 0 (and mode supervisor): VTY config file: the file read; refusal: no
-  VTY 'write': saved
-  VTY 'write file <other path>': saved
-  CTRL 'SET write-config-file <other path>': OK
-  CTRL 'SET write-config-file overwrite': OK
-  written, detach-release-timeout-ms 0 (configured):
-a-worker-pool
- mode supervisor
- workers 0
+ session-echo-interval 9
+ session-echo-misses 10
  detach-release-timeout-ms 0
-mode supervisor: no socket
-  mode supervisor without supervisor-socket: read 0, client mode yes, client check refused
-mode supervisor: file form
-  mode supervisor with the file form: read 0, client mode yes, client check refused
-mode supervisor: on-worker-failure shutdown
-  mode supervisor with on-worker-failure shutdown: read 0, client mode yes, client check refused
-mode supervisor: accepted
-  mode supervisor, inline, with a socket: read 0, client mode yes, client check ok
-mode legacy: not client mode
-  mode legacy (the default): read 0, client mode no, client check ok
+defaults are not written
+  every key at its default, or removed again: VTY config file: the file read; refusal: no
+  VTY 'write': saved
+  VTY 'write file <other path>': saved
+  CTRL 'SET write-config-file <other path>': OK
+  CTRL 'SET write-config-file overwrite': OK
+  written: no 'a-worker' section
+osmo-bsc's check: no socket
+  no supervisor-socket: read 0, A-worker yes, check refused
+osmo-bsc's check: accepted
+  with a supervisor-socket: read 0, A-worker yes, check ok
 PASSED

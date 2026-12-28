@@ -1,4 +1,4 @@
-/* A-worker pool: osmo-bsc's SCCP users bound through a worker (BSC side only; split from aworker_pool.h, N4) */
+/* A-worker: osmo-bsc's SCCP users bound through the worker (BSC side only) */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -17,40 +17,33 @@
  */
 #pragma once
 
-/* The SCCP-user API of the A-worker pool: osmo-bsc binds its SCCP users (A interface, Lb, ...) in the worker that owns
- * the cs7 instance. It is BSC-specific (bsc_sccp_backend.h); the pool's lifecycle API in aworker_pool.h is not, so that
- * a program without the BSC (bsc-aworker) can use the pool without this header. */
-
 #include <stdbool.h>
 #include <stdint.h>
 
 #include <osmocom/bsc/aworker_ipc.h>
-#include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/bsc_sccp_backend.h>
 
 struct osmo_ss7_instance;
 struct bsc_sccp_inst;
 
-/* SCCP Users bound through a worker */
-
 struct aworker_sccp_user_ops {
 	/*! The worker could not execute a TX_* request. See the TX_FAILED contract in aworker_ipc.h: an operation
 	 * with disposition EXECUTED_ERROR may or may not have reached the network and must not be replayed. */
 	void (*tx_failed)(struct bsc_sccp_user *user, const struct aworker_ipc_tx_failed *f);
-	/*! The user can no longer be used: the worker is gone or the bind failed. All SCCP connections of this
+	/*! The user can no longer be used: the worker is gone. All SCCP connections of this
 	 * user must be considered lost. Called at most once per 'available'. */
 	void (*unavailable)(struct bsc_sccp_user *user);
-	/*! The user is bound in its worker and can be used. */
+	/*! The user is bound in the worker and can be used. */
 	void (*available)(struct bsc_sccp_user *user);
 };
 
-/*! Bind an SCCP user in the worker that owns cs7 instance \a ss7. The bind is carried out as soon as that worker
- * is known and ready; until then, and whenever the worker is lost, transmit operations on the returned user fail
+/*! Bind an SCCP user in the worker, which owns cs7 instance \a ss7. The bind is carried out as soon as the worker is
+ * attached; until then, and whenever the worker is lost, transmit operations on the returned user fail
  * with -ENOTCONN and aworker_sccp_user_ready() is false.
  * \param[in] ctx talloc context of the returned user.
- * \param[in] ss7 cs7 instance (owned by a worker) this user belongs to.
- * \param[in] bsc_sccp the conn_id registry of that cs7 instance, kept by the main process.
- * \returns the new user, or NULL on allocation failure or if worker mode is not running. */
+ * \param[in] ss7 the worker's cs7 instance.
+ * \param[in] bsc_sccp the conn_id registry of that cs7 instance, kept by osmo-bsc.
+ * \returns the new user, or NULL on allocation failure or if the cs7 instance is not the worker's. */
 struct bsc_sccp_user *aworker_sccp_user_bind(void *ctx, struct osmo_ss7_instance *ss7,
 					     struct bsc_sccp_inst *bsc_sccp, const char *name,
 					     bsc_sccp_user_prim_cb prim_cb, uint16_t ssn,

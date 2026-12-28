@@ -17,7 +17,7 @@
  */
 
 /* W: the real executable (argv[1], bsc-aworker) runs its hidden worker role, started by this process exactly as the
- * Supervisor starts it (--aworker-fd, --aworker-index, --aworker-snapshot-fd, --aworker-incarnation). This process plays
+ * Supervisor starts it (--aworker-fd, --aworker-snapshot-fd, --aworker-incarnation). This process plays
  * the Supervisor on the control link and the BSC on the data links it hands over with ATTACH. The worker's asp points
  * at a free local port nobody listens on, so it never reaches a real STP. */
 
@@ -46,9 +46,10 @@
 #include <osmocom/core/utils.h>
 
 #include <osmocom/sigtran/sccp_helpers.h>
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
-#include <osmocom/bsc/aworker_pool.h>
+#include <osmocom/bsc/aworker.h>
 #include <osmocom/bsc/aworker_snapshot.h>
 #include "../aworker_test_fds.h"
 
@@ -58,7 +59,6 @@
 static void *ctx;
 static unsigned int failures;
 static const char *g_bin;
-static const char *g_osmo_bsc;	/* optional: osmo-bsc, for the legacy worker (W11) */
 static char g_dir[256];
 
 #define CHECK(exp) do { \
@@ -164,16 +164,14 @@ static void end_free(struct end *e)
 	e->link = NULL;
 }
 
-/* Our Supervisor end of the control link (classes as given); with_id false: assert no identity (osmo-bsc's main
- * process does not). */
-static void sup_alloc(struct end *e, int fd, unsigned int classes, bool with_id)
+/* Our Supervisor end of the control link. */
+static void sup_alloc(struct end *e, int fd, unsigned int classes)
 {
 	struct aworker_ipc_link_cfg cfg = {
 		.role = AWORKER_IPC_ROLE_MAIN, .worker_idx = 0, .pid = (uint32_t)getpid(), .ident = "test-supervisor",
 		.log_cat = DLGLOBAL, .classes = classes,
+		.id = { .boot_nonce = NONCE, .incarnation = INC },
 	};
-	if (with_id)
-		cfg.id = (struct aworker_ipc_identity){ .boot_nonce = NONCE, .incarnation = INC };
 	memset(e, 0, sizeof(*e));
 	e->name = "supervisor";
 	OSMO_ASSERT(aworker_ipc_link_alloc(&e->link, ctx, fd, &cfg, &e_ops, e) == 0);
@@ -203,13 +201,11 @@ struct worker {
 	char log[300];
 };
 
-/* bin: the executable to run in its worker role; incarnation 0: no --aworker-incarnation (osmo-bsc's workers);
- * window_ms >= 0: 'detach-release-timeout-ms' in the snapshot. */
-static void worker_start_bin_w(struct worker *w, const char *bin, unsigned int incarnation, unsigned int sup_classes,
-			       int window_ms)
+/* window_ms >= 0: 'detach-release-timeout-ms' in the snapshot. */
+static void worker_start_w(struct worker *w, unsigned int sup_classes, int window_ms)
 {
 	char win[64] = "";
-	char text[2048], fdarg[16], snaparg[16], incarg[16];
+	char text[2048], incarg[16];
 	int sv[2], logfd;
 	unsigned int port = free_port();
 
@@ -228,14 +224,14 @@ static void worker_start_bin_w(struct worker *w, const char *bin, unsigned int i
 		 "  local-ip 127.0.0.1\n"
 		 "  role asp\n"
 		 "  transport-role client\n"
-		 "a-worker-pool\n"
-		 " workers 1\n"
-		 " worker 0 cs7-instance 0\n"
+		 "a-worker\n"
+		 " cs7-instance 0\n"
+		 " supervisor-socket /nonexistent/s.sock\n"
 		 "%s", port, window_ms >= 0 ? (snprintf(win, sizeof(win), " detach-release-timeout-ms %d\n", window_ms), win)
 		 : "");
 	OSMO_ASSERT(aworker_snapshot_create(ctx, 0, text, strlen(text), &w->snap) == 0);
 	OSMO_ASSERT(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
-	snprintf(w->log, sizeof(w->log), "%s/worker.%u.log", g_dir, incarnation);
+	snprintf(w->log, sizeof(w->log), "%s/worker.log", g_dir);
 
 	w->pid = fork();
 	OSMO_ASSERT(w->pid >= 0);
@@ -247,29 +243,18 @@ static void worker_start_bin_w(struct worker *w, const char *bin, unsigned int i
 		test_close_fds_from(12);
 		for (int fd = 3; fd < 10; fd++)
 			close(fd);
-		snprintf(fdarg, sizeof(fdarg), "10");
-		snprintf(snaparg, sizeof(snaparg), "11");
-		snprintf(incarg, sizeof(incarg), "%u", incarnation);
-		if (incarnation)
-			execl(bin, bin, "--aworker-fd", fdarg, "--aworker-index", "0", "--aworker-snapshot-fd", snaparg,
-			      "--aworker-incarnation", incarg, (char *)NULL);
-		else
-			execl(bin, bin, "--aworker-fd", fdarg, "--aworker-index", "0", "--aworker-snapshot-fd", snaparg,
-			      (char *)NULL);
+		snprintf(incarg, sizeof(incarg), "%u", INC);
+		execl(g_bin, g_bin, "--aworker-fd", "10", "--aworker-snapshot-fd", "11", "--aworker-incarnation", incarg,
+		      (char *)NULL);
 		_exit(98);
 	}
 	close(sv[1]);
-	sup_alloc(&w->sup, sv[0], sup_classes, incarnation != 0);
+	sup_alloc(&w->sup, sv[0], sup_classes);
 }
 
-static void worker_start_bin(struct worker *w, const char *bin, unsigned int incarnation, unsigned int sup_classes)
+static void worker_start(struct worker *w)
 {
-	worker_start_bin_w(w, bin, incarnation, sup_classes, -1);
-}
-
-static void worker_start(struct worker *w, unsigned int incarnation, unsigned int sup_classes)
-{
-	worker_start_bin(w, g_bin, incarnation, sup_classes);
+	worker_start_w(w, AWORKER_IPC_CLASS_CONTROL, -1);
 }
 
 /* \returns the exit status (-1: not exited within ms). */
@@ -383,7 +368,7 @@ static void test_w(void)
 	int fd, rc;
 
 	printf("W1: the worker's control link (CONTROL only) and CS7_INFO\n");
-	worker_start(&w, INC, AWORKER_IPC_CLASS_CONTROL);
+	worker_start(&w);
 	WAIT_FOR(w.sup.last.type == AWORKER_IPC_MT_CS7_INFO || w.sup.closed, 10000);
 	CHECK(w.sup.ready == 1 && w.sup.last.type == AWORKER_IPC_MT_CS7_INFO);
 	printf("  handshake %s, CS7_INFO for cs7 instance %u\n", w.sup.ready ? "complete" : "MISSING",
@@ -514,7 +499,7 @@ static void test_w(void)
 	worker_end(&w);
 
 	printf("W10: an SCCP-user record on the control link closes it: the worker exits\n");
-	worker_start(&w, INC, AWORKER_IPC_CLASS_CONTROL | AWORKER_IPC_CLASS_DATA);
+	worker_start_w(&w, AWORKER_IPC_CLASS_CONTROL | AWORKER_IPC_CLASS_DATA, -1);
 	WAIT_FOR(w.sup.last.type == AWORKER_IPC_MT_CS7_INFO || w.sup.closed, 10000);
 	OSMO_ASSERT(aworker_ipc_enc_user_bind(ctx, &msg, 1, 0, 254, "msc-0") == 0);
 	CHECK(aworker_ipc_link_send(w.sup.link, msg, NULL) == 0);
@@ -524,8 +509,8 @@ static void test_w(void)
 	CHECK(log_has(&w, "which this link does not carry"));
 	worker_end(&w);
 
-	printf("W12: detaching with a window: the users stay bound for exactly the window, then the report\n");
-	worker_start_bin_w(&w, g_bin, INC, AWORKER_IPC_CLASS_CONTROL, 300);
+	printf("W12: detaching with a window and no connection to release: the window is not waited for\n");
+	worker_start_w(&w, AWORKER_IPC_CLASS_CONTROL, 300);
 	WAIT_FOR(w.sup.last.type == AWORKER_IPC_MT_CS7_INFO || w.sup.closed, 10000);
 	s = attach(&w, 21, INC, &fd);
 	bsc_alloc(&bsc, fd, 21);
@@ -544,26 +529,23 @@ static void test_w(void)
 		printf("  the data link is closed at once: %s\n", bsc.closed && ms_since(&t0) < 250 ? "yes" : "NO");
 		CHECK(bsc.closed && ms_since(&t0) < 250);
 
-		printf("W13: during the window: a second DETACH is ignored, an ATTACH is refused\n");
-		OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &d, 21) == 0);
-		CHECK(aworker_ipc_link_send(w.sup.link, d, NULL) == 0);
-		pump_ms(30);
-		CHECK(w.sup.n_state == n);
-		s = attach(&w, 22, INC, &fd);
-		print_state("ATTACH(22) during the window", s);
-		CHECK(s->u.state.session_id == 22 && s->u.state.cause == AWORKER_IPC_SC_ATTACH_REFUSED);
-		CHECK(eof_within(fd, 2000));
-		close(fd);
-		n = w.sup.n_state;
 		WAIT_FOR(w.sup.n_state > n, 3000);
 		ms = ms_since(&t0);
-		CHECK(w.sup.n_state == n + 1);
-		print_state("at the end of the window", &w.sup.state);
+		print_state("DETACH(21)", &w.sup.state);
 		printf("  window %u ms; the report came %s\n", w.sup.state.u.state.report.window_ms,
-		       ms >= 290 && ms < 1000 ? "after 300 ms, not before" : "AT THE WRONG TIME");
+		       ms < 250 ? "at once" : "LATE");
 		CHECK(w.sup.state.u.state.session_id == 21 && w.sup.state.u.state.cause == AWORKER_IPC_SC_DETACH_REQ
 		      && w.sup.state.u.state.report.window_ms == 300 && w.sup.state.u.state.users_unbound == 1);
-		CHECK(ms >= 290 && ms < 1000);
+		CHECK(ms < 250);
+
+		printf("W13: a second DETACH of the same session is answered, and changes nothing\n");
+		n = w.sup.n_state;
+		OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &d, 21) == 0);
+		CHECK(aworker_ipc_link_send(w.sup.link, d, NULL) == 0);
+		WAIT_FOR(w.sup.n_state > n, 3000);
+		print_state("DETACH(21) again", &w.sup.state);
+		CHECK(w.sup.n_state == n + 1 && w.sup.state.u.state.session_id == 21
+		      && w.sup.state.u.state.state == AWORKER_IPC_ATT_DETACHED && w.sup.state.u.state.users_unbound == 0);
 	}
 	end_free(&bsc);
 
@@ -609,30 +591,6 @@ static void test_w(void)
 	CHECK(aworker_ipc_link_send(w.sup.link, msg, NULL) == 0);
 	CHECK(worker_wait(&w, 10000) == AWORKER_EXIT_OK);
 	worker_end(&w);
-
-	if (!g_osmo_bsc)
-		return;
-	printf("W11: osmo-bsc's worker (legacy): one link for control and SCCP users, as before; no ATTACH\n");
-	worker_start_bin(&w, g_osmo_bsc, 0, 0);
-	WAIT_FOR(w.sup.last.type == AWORKER_IPC_MT_CS7_INFO || w.sup.closed, 10000);
-	CHECK(w.sup.last.type == AWORKER_IPC_MT_CS7_INFO);
-	OSMO_ASSERT(aworker_ipc_enc_user_bind(ctx, &msg, 1, 0, 254, "msc-0") == 0);
-	CHECK(aworker_ipc_link_send(w.sup.link, msg, NULL) == 0);
-	WAIT_FOR(w.sup.last.type == AWORKER_IPC_MT_USER_BIND_RESULT || w.sup.closed, 5000);
-	printf("  USER_BIND on the one link: %s %u\n", aworker_ipc_msg_type_name(w.sup.last.type),
-	       w.sup.last.u.bind_result);
-	CHECK(w.sup.last.type == AWORKER_IPC_MT_USER_BIND_RESULT && w.sup.last.u.bind_result == AWORKER_IPC_BIND_OK);
-	{
-		int sp[2];
-		OSMO_ASSERT(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0);
-		OSMO_ASSERT(aworker_ipc_enc_attach(ctx, &msg, 5, 1) == 0);
-		CHECK(aworker_ipc_link_send_fd(w.sup.link, msg, sp[1], NULL) == 0);
-		close(sp[0]);
-	}
-	rc = worker_wait(&w, 10000);
-	printf("  ATTACH to a legacy worker: exit %d\n", rc);
-	CHECK(rc == AWORKER_EXIT_LINK);
-	worker_end(&w);
 }
 
 int main(int argc, char **argv)
@@ -640,11 +598,10 @@ int main(int argc, char **argv)
 	char cmd[300];
 
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s PATH-TO-bsc-aworker [PATH-TO-osmo-bsc]\n", argv[0]);
+		fprintf(stderr, "usage: %s PATH-TO-bsc-aworker\n", argv[0]);
 		return 2;
 	}
 	g_bin = argv[1];
-	g_osmo_bsc = argc > 2 ? argv[2] : NULL;
 	ctx = talloc_named_const(NULL, 0, "aworker_wsplit_test");
 	msgb_talloc_ctx_init(ctx, 0);
 	osmo_init_logging2(ctx, &test_log_info);

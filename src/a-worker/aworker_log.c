@@ -158,7 +158,7 @@ const struct log_info_cat osmo_bsc_categories[Debug_LastEntry] = {
 	},
 	[DAWORKER] = {
 		.name = "DAWORKER",
-		.description = "A-interface worker pool (SIGTRAN worker processes and their IPC)",
+		.description = "A-interface worker (SIGTRAN worker process and its IPC)",
 		.enabled = 1, .loglevel = LOGL_NOTICE,
 	},
 };

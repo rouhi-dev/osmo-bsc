@@ -19,32 +19,29 @@ AM_LDFLAGS = \
 	$(NULL)
 
 EXTRA_DIST = \
-	aworker_proc_test.ok \
+	aworker_life_test.ok \
 	$(NULL)
 
 check_PROGRAMS = \
-	aworker_proc_test \
+	aworker_life_test \
 	$(NULL)
 
-aworker_proc_test_SOURCES = \
-	aworker_proc_test.c \
+aworker_life_test_SOURCES = \
+	aworker_life_test.c \
 	$(NULL)
 
-# Link-time seams of the test (see the comment at the top of aworker_proc_test.c). Per-target LDFLAGS replace
+# Link-time seams of the test (see the comment at the top of aworker_life_test.c). Per-target LDFLAGS replace
 # AM_LDFLAGS, so repeat them.
-aworker_proc_test_LDFLAGS = \
+aworker_life_test_LDFLAGS = \
 	$(AM_LDFLAGS) \
 	-Wl,--wrap=waitpid \
 	-Wl,--wrap=prctl \
 	-Wl,--wrap=fork \
 	-Wl,--wrap=memfd_create \
-	-Wl,--wrap=open \
-	-Wl,--wrap=__open_2 \
-	-Wl,--wrap=fexecve \
 	$(NULL)
 
-aworker_proc_test_LDADD = \
-	$(top_builddir)/src/osmo-bsc/libbsc.la \
+aworker_life_test_LDADD = \
+	$(top_builddir)/src/a-worker/libaworker.la \
 	$(LIBOSMOCORE_LIBS) \
 	$(LIBOSMOGSM_LIBS) \
 	$(LIBOSMOVTY_LIBS) \
@@ -53,4 +50,4 @@ aworker_proc_test_LDADD = \
 
 .PHONY: update_exp
 update_exp:
-	$(builddir)/aworker_proc_test > $(srcdir)/aworker_proc_test.ok
+	$(builddir)/aworker_life_test > $(srcdir)/aworker_life_test.ok

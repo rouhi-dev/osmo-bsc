@@ -1,4 +1,4 @@
-/* Tests of the A-worker's snapshot mode and its command line option (S2-2 step 6, decision D-6) */
+/* Tests of the A-worker's worker role: reading the configuration snapshot, reporting the cs7 instance */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -16,13 +16,11 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* W: the real aworker_run(), in a child process of its own, with this process as its main process on the IPC link.
+/* W: the real aworker_run(), in a child process of its own, with this process as its Supervisor on the control link.
  *    What the child does is recorded through test-only wraps (-Wl,--wrap, see Makefile.am): whether the configuration
  *    was parsed at all, whether the snapshot descriptor was already closed then, and what exists afterwards (cs7
- *    instances, ASPs, instance-1 transport sockets) -- also when it exits (atexit()). Transports use TCP on 127.0.0.1 with ports
- *    free when the test starts; nothing outside this host is contacted.
- * R-1: the real osmo-bsc binary (argv[1], or ../../src/osmo-bsc/osmo-bsc from the test's build directory) with the
- *    worker options: every invalid snapshot-mode combination exits 2; the legacy ones behave as before. */
+ *    instances, transport sockets) -- also when it exits (atexit()). Its transport is TCP to a port of this process
+ *    on 127.0.0.1; nothing outside this host is contacted. */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -59,17 +57,17 @@
 #include <osmocom/vty/vty.h>
 
 #include <osmocom/bsc/aworker.h>
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_cfg_view.h>
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_log.h>
-#include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/aworker_snapshot.h>
 #include <arpa/inet.h>
 
 static void *ctx;
 static char g_dir[256];
-static unsigned int g_port, g_port2;
+static unsigned int g_port2;
 static unsigned int failures;
 
 #define CHECK(exp) do { \
@@ -109,15 +107,15 @@ static unsigned int free_port(void)
 	return ntohs(a.sin_port);
 }
 
-/* Text with every "@P" replaced by g_port and "@Q" by g_port2 (talloc'ed). */
+/* Text with every "@Q" replaced by g_port2 (talloc'ed). */
 static char *ports(const char *text)
 {
 	char *out = talloc_strdup(ctx, "");
 	const char *s;
 
 	for (s = text; *s; s++) {
-		if (s[0] == '@' && (s[1] == 'P' || s[1] == 'Q')) {
-			out = talloc_asprintf_append_buffer(out, "%u", s[1] == 'P' ? g_port : g_port2);
+		if (s[0] == '@' && s[1] == 'Q') {
+			out = talloc_asprintf_append_buffer(out, "%u", g_port2);
 			s++;
 		} else {
 			out = talloc_strndup_append_buffer(out, s, 1);
@@ -191,11 +189,10 @@ static void listen_peer(void)
 
 static struct {
 	int report_fd;		/* pipe to the parent */
-	int snap_fd;		/* the snapshot descriptor the child was given (-1: legacy) */
+	int snap_fd;		/* the snapshot descriptor the child was given */
 	bool snap_known;	/* snap_dev / snap_ino: the file it referred to (if it was open) */
 	dev_t snap_dev;
 	ino_t snap_ino;
-	bool bypass_d13;	/* aworker_cfg_check_worker_view() finds nothing */
 	unsigned int parses;
 } g_child;
 
@@ -226,8 +223,6 @@ static const char *snap_state(void)
 {
 	struct stat st;
 
-	if (g_child.snap_fd < 0)
-		return "none";
 	if (fstat(g_child.snap_fd, &st) < 0)
 		return "closed";
 	return g_child.snap_known && st.st_dev == g_child.snap_dev && st.st_ino == g_child.snap_ino ? "OPEN" : "closed";
@@ -247,16 +242,16 @@ int __wrap_vty_read_config_filep(FILE *confp, void *priv)
 	return rc;
 }
 
-unsigned int __real_aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-						  struct aworker_cfg_problem *out, unsigned int max);
-unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-						  struct aworker_cfg_problem *out, unsigned int max);
-unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-						  struct aworker_cfg_problem *out, unsigned int max)
+unsigned int __real_aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
+						  unsigned int max);
+unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
+						  unsigned int max);
+unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
+						  unsigned int max)
 {
-	unsigned int n = __real_aworker_cfg_check_worker_view(text, len, worker_idx, out, max);
-	child_report("view check: %u problem(s)%s\n", n, g_child.bypass_d13 ? ", ignored (test bypass)" : "");
-	return g_child.bypass_d13 ? 0 : n;
+	unsigned int n = __real_aworker_cfg_check_worker_view(text, len, out, max);
+	child_report("view check: %u problem(s)\n", n);
+	return n;
 }
 
 static void child_atexit(void)
@@ -266,7 +261,7 @@ static void child_atexit(void)
 }
 
 /***********************************************************************
- * The parent's side: the main process on the IPC link
+ * The parent's side: the Supervisor on the control link
  ***********************************************************************/
 
 static struct {
@@ -305,14 +300,11 @@ static const struct aworker_ipc_link_ops m_ops = {
 
 struct w_case {
 	const char *label;
-	unsigned int idx;
-	const char *text;	/* the snapshot's contents (snapshot mode) */
+	const char *text;	/* the snapshot's contents */
 	bool unsealed;		/* a memfd without seals instead of a snapshot */
 	bool closed_fd;		/* a descriptor that is not open */
-	const char *legacy_file;/* legacy mode: this config file */
-	bool bypass_d13;
-	unsigned int incarnation;	/* the worker's (aworker_incarnation; 0: unknown) */
-	unsigned int main_incarnation;	/* what the main process' HELLO asserts (0: nothing) */
+	unsigned int incarnation;	/* the worker's (aworker_incarnation) */
+	unsigned int sup_incarnation;	/* what the Supervisor's HELLO asserts */
 };
 
 /* What the child reported, and how it ended. */
@@ -339,10 +331,10 @@ static void run_worker(const struct w_case *c, struct w_result *r)
 	struct aworker_snapshot *s = NULL;
 	struct aworker_ipc_link_cfg cfg = {
 		.role = AWORKER_IPC_ROLE_MAIN,
-		.worker_idx = (uint16_t)c->idx,
 		.ident = "aworker_worker_test",
 		.log_cat = DAWORKER,
-		.id = { .incarnation = c->main_incarnation },
+		.id = { .incarnation = c->sup_incarnation },
+		.classes = AWORKER_IPC_CLASS_CONTROL,
 	};
 	struct aworker_ipc_link *link = NULL;
 	char logpath[300];
@@ -353,16 +345,14 @@ static void run_worker(const struct w_case *c, struct w_result *r)
 
 	memset(r, 0, sizeof(*r));
 	memset(&g_main, 0, sizeof(g_main));
-	if (c->legacy_file) {
-		snap_fd = -1;
-	} else if (c->closed_fd) {
+	if (c->closed_fd) {
 		snap_fd = dup(0);
 		close(snap_fd);
 	} else if (c->unsealed) {
 		snap_fd = memfd_create("unsealed", MFD_CLOEXEC);
 		OSMO_ASSERT(snap_fd >= 0 && write(snap_fd, c->text, strlen(c->text)) == (ssize_t)strlen(c->text));
 	} else {
-		OSMO_ASSERT(aworker_snapshot_create(ctx, c->idx, c->text, strlen(c->text), &s) == 0);
+		OSMO_ASSERT(aworker_snapshot_create(ctx, 0, c->text, strlen(c->text), &s) == 0);
 		snap_fd = s->fd;
 	}
 	OSMO_ASSERT(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0);
@@ -389,10 +379,9 @@ static void run_worker(const struct w_case *c, struct w_result *r)
 				g_child.snap_ino = st.st_ino;
 			}
 		}
-		g_child.bypass_d13 = c->bypass_d13;
 		atexit(child_atexit);
 		aworker_incarnation = c->incarnation;
-		aworker_run(ctx, sp[1], c->idx, c->legacy_file, snap_fd);
+		aworker_run(ctx, sp[1], snap_fd);
 	}
 	close(sp[1]);
 	close(rp[1]);
@@ -434,25 +423,25 @@ static void run_worker(const struct w_case *c, struct w_result *r)
 	aworker_snapshot_close(s);
 }
 
-/* Run case c; print what happened (the child's report lines, the exit code, the main process' view). */
+/* Run case c; print what happened (the child's report lines, the exit code, the Supervisor's view). */
 static void w_case(const struct w_case *c, struct w_result *r)
 {
 	char *line, *save = NULL, rep[sizeof(r->report)];
 
 	run_worker(c, r);
-	printf("  %s (worker %u):\n", c->label, c->idx);
+	printf("  %s:\n", c->label);
 	osmo_strlcpy(rep, r->report, sizeof(rep));
 	for (line = strtok_r(rep, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
 		printf("    child: %s\n", line);
 	if (r->cs7_info)
-		printf("    main process: CS7_INFO with %u cs7 instance(s), the first %u\n", r->cs7_count, r->cs7_id);
+		printf("    Supervisor: CS7_INFO with %u cs7 instance(s), the first %u\n", r->cs7_count, r->cs7_id);
 	else
-		printf("    main process: no CS7_INFO\n");
+		printf("    Supervisor: no CS7_INFO\n");
 	printf("    exit code %d\n", r->exit_code);
 }
 
 /***********************************************************************
- * W: snapshot mode, really parsed
+ * W: the real aworker_run() in a child, really parsed
  ***********************************************************************/
 
 static const char *cfg_real =
@@ -462,11 +451,6 @@ static const char *cfg_real =
 	" bind 127.0.0.1\n"
 	"cs7 instance 0\n"
 	" point-code 0.23.3\n"
-	" asp asp-a0 @P 0 m3ua tcp\n"
-	"  remote-ip 127.0.0.1\n"
-	"  local-ip 127.0.0.1\n"
-	"  role asp\n"
-	"  transport-role client\n"
 	"cs7 instance 1\n"
 	" point-code 0.23.4\n"
 	" asp asp-a1 @Q 0 m3ua tcp\n"
@@ -474,363 +458,87 @@ static const char *cfg_real =
 	"  local-ip 127.0.0.1\n"
 	"  role asp\n"
 	"  transport-role client\n"
-	"a-worker-pool\n"
-	" workers 2\n"
-	" worker 0 cs7-instance 0\n"
-	" worker 1 cs7-instance 1\n";
+	"a-worker\n"
+	" cs7-instance 1\n";
 
-static char *view_of(unsigned int idx)
+static char *view(void)
 {
 	struct aworker_cfg_model *m;
 	char *text = ports(cfg_real), *v;
 
 	OSMO_ASSERT(aworker_cfg_model_build_buf(ctx, "real", text, strlen(text), &m) == 0);
-	v = aworker_cfg_model_view(ctx, m, AWORKER_CFG_VIEW_WORKER, idx, NULL);
+	v = aworker_cfg_model_view(ctx, m, AWORKER_CFG_VIEW_WORKER, NULL);
 	OSMO_ASSERT(v);
 	talloc_free(m);
 	talloc_free(text);
 	return v;
 }
 
-static bool reported(const struct w_result *r, const char *needle)
+/* One case: expected exit code, whether its view may be parsed, and what its log must say. */
+static void expect(struct w_case c, int exit_code, bool parsed, const char *log)
 {
-	return strstr(r->report, needle) != NULL;
-}
+	struct w_result r;
 
-static bool logged(const struct w_result *r, const char *needle)
-{
-	return strstr(r->log, needle) != NULL;
-}
-
-/* A refused snapshot: exit 66, never parsed, the snapshot descriptor closed, nothing created, the reason logged. */
-static void expect_refused(const struct w_result *r, const char *why)
-{
-	CHECK(r->exit_code == AWORKER_EXIT_CONFIG);
-	CHECK(!reported(r, "parse started"));
-	CHECK(reported(r, "exit: parses 0; snapshot descriptor closed; cs7 instances 0; instance-1 transport sockets 0"));
-	CHECK(!r->cs7_info);
-	CHECK(logged(r, why));
-	if (!logged(r, why))
-		printf("    (expected in the worker's log: '%s')\n", why);
+	if (!c.incarnation)
+		c.incarnation = c.sup_incarnation = 1;
+	w_case(&c, &r);
+	CHECK(r.exit_code == exit_code);
+	CHECK((strstr(r.report, "parse started") != NULL) == parsed);
+	CHECK(!strstr(r.report, "OPEN"));
+	CHECK(r.cs7_info == (exit_code == AWORKER_EXIT_OK));
+	CHECK(!r.cs7_info || (r.cs7_count == 1 && r.cs7_id == 1));
+	/* what is refused before the parse has created nothing */
+	CHECK(parsed || strstr(r.report, "cs7 instances 0; instance-1 transport sockets 0"));
+	if (log && !strstr(r.log, log)) {
+		printf("    log WITHOUT '%s':\n%s", log, r.log);
+		failures++;
+	}
 }
 
 static void part_w(void)
 {
-	char *w0 = view_of(0), *w1 = view_of(1), *t, path[300];
-	struct w_case c;
-	struct w_result r;
-	FILE *f;
+	char *v = view(), *t, *at;
 
-	printf("W: snapshot mode, the real aworker_run() in a child, really parsed\n");
-
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view, sealed snapshot";
-	c.idx = 1;
-	c.text = w1;
-	w_case(&c, &r);
-	CHECK(r.exit_code == AWORKER_EXIT_OK);
-	CHECK(reported(&r, "view check: 0 problem(s)\nparse started; snapshot descriptor closed then\n"));
-	CHECK(reported(&r, "parse result 0; afterwards: cs7 instances 1, instance-1 transport sockets 1"));
-	CHECK(r.cs7_info && r.cs7_count == 1 && r.cs7_id == 1);
-	CHECK(reported(&r, "exit: parses 1; snapshot descriptor closed;"));
-
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view in a memfd without seals";
-	c.idx = 1;
-	c.text = w1;
-	c.unsealed = true;
-	w_case(&c, &r);
-	expect_refused(&r, "configuration snapshot refused: snapshot descriptor");
-	CHECK(!reported(&r, "view check"));
-
-	memset(&c, 0, sizeof(c));
-	c.label = "a descriptor that is not open";
-	c.idx = 1;
-	c.closed_fd = true;
-	w_case(&c, &r);
-	expect_refused(&r, "configuration snapshot refused: snapshot descriptor");
-
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view, given to worker 0";
-	c.idx = 0;
-	c.text = w1;
-	w_case(&c, &r);
-	expect_refused(&r, "has no 'cs7 instance 0' section");
-
-	c.label = "the same with the view check bypassed (test only): one cs7 instance, but not the declared one";
-	c.bypass_d13 = true;
-	w_case(&c, &r);
-	CHECK(r.exit_code == AWORKER_EXIT_CONFIG);
-	CHECK(reported(&r, "parse result 0; afterwards: cs7 instances 1,"));
-	CHECK(!r.cs7_info);
-	CHECK(logged(&r, "are not exactly the cs7 instance 0 declared for this worker"));
-
-	t = talloc_asprintf(ctx, "%s%s", w0, strstr(w1, "cs7 instance 1\n"));
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 0's view with worker 1's cs7 instance (its asp node) added";
-	c.idx = 0;
-	c.text = t;
-	w_case(&c, &r);
-	expect_refused(&r, "cs7 instance 1 is not worker 0's");
-
-	c.label = "the same with the view check bypassed (test only): the check after the parse refuses it";
-	c.bypass_d13 = true;
-	w_case(&c, &r);
-	CHECK(r.exit_code == AWORKER_EXIT_CONFIG);
-	CHECK(reported(&r, "ignored (test bypass)\nparse started; snapshot descriptor closed then\n"));
-	CHECK(!r.cs7_info);
-	CHECK(logged(&r, "are not exactly the cs7 instance 0 declared for this worker"));
+	printf("W: the worker role, its view really parsed\n");
+	expect((struct w_case){ .label = "the worker's view, sealed snapshot", .text = v }, AWORKER_EXIT_OK, true,
+	       "aworker inc 1: A-worker starting: pid ");
+	expect((struct w_case){ .label = "a memfd without seals", .text = v, .unsealed = true }, AWORKER_EXIT_CONFIG, false,
+	       "configuration snapshot refused: ");
+	expect((struct w_case){ .label = "a descriptor that is not open", .text = v, .closed_fd = true }, AWORKER_EXIT_CONFIG,
+	       false, "configuration snapshot refused: ");
+	t = talloc_asprintf(ctx, "%scs7 instance 0\n asp asp-x 2905 0 m3ua\n", v);
+	expect((struct w_case){ .label = "another cs7 instance added", .text = t }, AWORKER_EXIT_CONFIG, false,
+	       "cs7 instance 0 is not the worker's");
 	talloc_free(t);
-
-	/* Its own cs7 instance in two sections (each with a transport): with the view check bypassed, the parse creates
-	 * one instance, but the configuration names it twice -- the check after the parse refuses it. */
-	t = talloc_asprintf(ctx, "%scs7 instance 1\n asp asp-b1 %u 0 m3ua tcp\n  remote-ip 127.0.0.1\n"
-			    "  local-ip 127.0.0.1\n  role asp\n  transport-role client\n", w1, g_port);
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view with its cs7 instance in a second section, view check bypassed (test only)";
-	c.idx = 1;
-	c.text = t;
-	c.bypass_d13 = true;
-	w_case(&c, &r);
-	CHECK(r.exit_code == AWORKER_EXIT_CONFIG);
-	CHECK(reported(&r, "parse result 0;"));
-	CHECK(!r.cs7_info);
-	CHECK(logged(&r, "are not exactly the cs7 instance 1 declared for this worker"));
+	t = talloc_asprintf(ctx, "%slog file %s/w.log\n", v, g_dir);
+	expect((struct w_case){ .label = "a 'log file' added", .text = t }, AWORKER_EXIT_CONFIG, false, "never writes the BSC's log");
 	talloc_free(t);
-
-	snprintf(path, sizeof(path), "%s/worker.file.log", g_dir);
-	t = talloc_asprintf(ctx, "%slog file %s\n", w1, path);
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view with a 'log file'";
-	c.idx = 1;
-	c.text = t;
-	w_case(&c, &r);
-	expect_refused(&r, "a worker never writes the BSC's log files");
-	printf("    the log file exists: %s\n", access(path, F_OK) == 0 ? "YES" : "no");
-	CHECK(access(path, F_OK) != 0);
+	t = talloc_asprintf(ctx, "%s exit\n", v);
+	expect((struct w_case){ .label = "an 'exit' added", .text = t }, AWORKER_EXIT_CONFIG, false, "'exit' / 'end'");
 	talloc_free(t);
-
-	t = talloc_asprintf(ctx, "%s exit\n", w1);
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view with an 'exit'";
-	c.idx = 1;
-	c.text = t;
-	w_case(&c, &r);
-	expect_refused(&r, "'exit' / 'end' in a worker view");
+	t = talloc_strdup(ctx, v);
+	at = strstr(t, "  role asp\n");
+	memcpy(at, "  rule", 6);
+	expect((struct w_case){ .label = "a command the parser does not know", .text = t }, AWORKER_EXIT_CONFIG, true,
+	       "cannot parse the configuration snapshot");
 	talloc_free(t);
-
-	/* Legacy mode, unchanged: a config file; the 'a-worker-pool' section is refused there. */
-	snprintf(path, sizeof(path), "%s/legacy.cfg", g_dir);
-	t = ports("cs7 instance 1\n"
-		  " point-code 0.23.4\n"
-		  " asp asp-a1 @Q 0 m3ua tcp\n"
-		  "  remote-ip 127.0.0.1\n"
-		  "  local-ip 127.0.0.1\n"
-		  "  role asp\n"
-		  "  transport-role client\n");
-	f = fopen(path, "w");
-	OSMO_ASSERT(f && fputs(t, f) >= 0 && fclose(f) == 0);
-	memset(&c, 0, sizeof(c));
-	c.label = "legacy config file";
-	c.idx = 1;
-	c.legacy_file = path;
-	w_case(&c, &r);
-	CHECK(r.exit_code == AWORKER_EXIT_OK && r.cs7_info && r.cs7_count == 1 && r.cs7_id == 1);
-	CHECK(!reported(&r, "view check"));
-	/* (A config file is parsed by vty_read_config_file(), inside libosmovty: no "parse" record.) */
-	CHECK(reported(&r, "exit: parses 0; snapshot descriptor none; cs7 instances 1; instance-1 transport sockets 1"));
+	t = talloc_strdup(ctx, v);
+	at = strstr(t, " m3ua tcp\n");
+	memcpy(at, " sua sctp\n", 10);
+	expect((struct w_case){ .label = "SUA, which libosmo-sigtran cannot transmit", .text = t }, AWORKER_EXIT_CONFIG, true,
+	       "is configured for SUA");
 	talloc_free(t);
-	t = talloc_asprintf(ctx, "%sa-worker-pool\n workers 2\n worker 1 cs7-instance 1\n", ports(
-		"cs7 instance 1\n"
-		" point-code 0.23.4\n"
-		" asp asp-a1 @P 0 m3ua tcp\n"
-		"  remote-ip 127.0.0.1\n"
-		"  local-ip 127.0.0.1\n"
-		"  role asp\n"
-		"  transport-role client\n"));
-	f = fopen(path, "w");
-	OSMO_ASSERT(f && fputs(t, f) >= 0 && fclose(f) == 0);
-	c.label = "legacy config file with an 'a-worker-pool' section";
-	w_case(&c, &r);
-	CHECK(r.exit_code == AWORKER_EXIT_CONFIG && !r.cs7_info);
-	CHECK(logged(&r, "has an 'a-worker-pool' section"));
-	talloc_free(t);
-
-	/* Protocol 2.0: a worker that knows its incarnation asserts it in its HELLO; a main process expecting another
-	 * one is refused by both sides, before the worker reports anything. */
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view, incarnation 5, the main process expects 5";
-	c.idx = 1;
-	c.text = w1;
-	c.incarnation = 5;
-	c.main_incarnation = 5;
-	w_case(&c, &r);
-	CHECK(r.exit_code == AWORKER_EXIT_OK && r.cs7_info && r.cs7_id == 1);
-	c.label = "worker 1's view, incarnation 5, the main process expects 6";
-	c.main_incarnation = 6;
-	w_case(&c, &r);
-	CHECK(r.exit_code == AWORKER_EXIT_LINK && !r.cs7_info);
-	CHECK(logged(&r, "peer HELLO: incarnation 6, expected 5"));
-	talloc_free(w0);
-	talloc_free(w1);
-}
-
-/***********************************************************************
- * R-1: the osmo-bsc command line
- ***********************************************************************/
-
-static const char *g_bsc;
-
-/* Run osmo-bsc with args (NULL-terminated); \returns its exit code (-1: killed), its stderr in err. */
-static int run_bsc(const char *const *args, char *err, size_t errlen)
-{
-	char *argv[16], outpath[300];
-	unsigned int n = 0;
-	unsigned long end;
-	int status, fd;
-	pid_t pid;
-
-	argv[n++] = (char *)g_bsc;
-	while (*args && n < ARRAY_SIZE(argv) - 1)
-		argv[n++] = (char *)*args++;
-	argv[n] = NULL;
-	snprintf(outpath, sizeof(outpath), "%s/bsc.err", g_dir);
-	fflush(stdout);
-	fflush(stderr);
-	pid = fork();
-	OSMO_ASSERT(pid >= 0);
-	if (pid == 0) {
-		fd = open(outpath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-		if (fd < 0 || dup2(fd, 2) != 2)
-			_exit(127);
-		fd = open("/dev/null", O_RDWR);
-		if (fd < 0 || dup2(fd, 1) != 1 || dup2(fd, 0) != 0)
-			_exit(127);
-		execv(g_bsc, argv);
-		_exit(127);
-	}
-	end = now_ms() + 30000;
-	while (waitpid(pid, &status, WNOHANG) != pid) {
-		if (now_ms() > end) {
-			kill(pid, SIGKILL);
-			OSMO_ASSERT(waitpid(pid, &status, 0) == pid);
-			break;
-		}
-		usleep(2000);
-	}
-	err[0] = '\0';
-	fd = open(outpath, O_RDONLY);
-	if (fd >= 0) {
-		slurp_fd(fd, err, errlen);
-		close(fd);
-	}
-	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-static void r1_case(const char *label, const char *const *args, int expect_rc, const char *expect_err)
-{
-	char err[8192];
-	int rc = run_bsc(args, err, sizeof(err));
-	bool said = !expect_err || strstr(err, expect_err);
-
-	printf("  %s: exit %d%s\n", label, rc, said ? "" : " (NOT the expected message)");
-	CHECK(rc == expect_rc);
-	CHECK(said);
-	if (!said)
-		printf("    expected '%s'\n", expect_err);
-}
-
-static void part_r1(void)
-{
-	char out[8192];
-
-	printf("R-1: the osmo-bsc command line (descriptors 900 and up are not open)\n");
-	{
-		const char *a[] = { "--aworker-snapshot-fd", "901", NULL };
-		r1_case("--aworker-snapshot-fd without --aworker-fd", a, 2, "--aworker-snapshot-fd requires --aworker-fd");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "0", "--aworker-snapshot-fd", "901",
-				    "--aworker-config", "/nonexistent/w.cfg", NULL };
-		r1_case("with --aworker-config as well", a, 2, "cannot be combined");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "0", "--aworker-snapshot-fd", "900", NULL };
-		r1_case("the same descriptor as --aworker-fd", a, 2, "must differ from --aworker-fd");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "0", "--aworker-snapshot-fd", "2", NULL };
-		r1_case("descriptor 2", a, 2, "needs a file descriptor above 2");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "0", "--aworker-snapshot-fd", "0", NULL };
-		r1_case("descriptor 0", a, 2, "needs a file descriptor above 2");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "0", "--aworker-snapshot-fd", "9x", NULL };
-		r1_case("not a number", a, 2, "needs a file descriptor above 2");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-snapshot-fd", "901", NULL };
-		r1_case("without --aworker-index", a, 2, "requires --aworker-index with a worker index from 0 to 15");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "abc", "--aworker-snapshot-fd", "901", NULL };
-		r1_case("--aworker-index 'abc'", a, 2, "requires --aworker-index with a worker index from 0 to 15");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "+1", "--aworker-snapshot-fd", "901", NULL };
-		r1_case("--aworker-index '+1'", a, 2, "requires --aworker-index with a worker index from 0 to 15");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "16", "--aworker-snapshot-fd", "901", NULL };
-		r1_case("--aworker-index 16", a, 2, "requires --aworker-index with a worker index from 0 to 15");
-	}
-	{
-		/* Valid: past the command line, the worker refuses the descriptor 901, which is not open. */
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "15", "--aworker-snapshot-fd", "901", NULL };
-		r1_case("valid options, descriptor not open", a, AWORKER_EXIT_CONFIG, "configuration snapshot refused");
-	}
-	/* Legacy, unchanged: a malformed index is taken as atoi() takes it; the IPC link on 900 fails. */
-	{
-		const char *a[] = { "--aworker-fd", "900", "--aworker-index", "abc", "--aworker-config", "/nonexistent/w.cfg",
-				    NULL };
-		r1_case("legacy: --aworker-index 'abc' (not checked)", a, AWORKER_EXIT_LINK,
-			"cannot set up the IPC link on fd 900");
-	}
-	{
-		const char *a[] = { "--aworker-fd", "900", NULL };
-		r1_case("legacy: --aworker-fd without --aworker-config", a, 2, "--aworker-fd requires --aworker-config");
-	}
-	{
-		const char *a[] = { "--aworker-config", "/nonexistent/w.cfg", NULL };
-		r1_case("legacy: --aworker-config without --aworker-fd", a, 2, "--aworker-config requires --aworker-fd");
-	}
-	{
-		const char *a[] = { "--help", NULL };
-		char *argv0 = (char *)g_bsc;
-		int rc;
-		/* --help goes to stdout: run it with stdout captured. */
-		char cmd[600];
-		FILE *p;
-		snprintf(cmd, sizeof(cmd), "'%s' --help 2>/dev/null", argv0);
-		p = popen(cmd, "r");
-		OSMO_ASSERT(p);
-		slurp_fd(fileno(p), out, sizeof(out));
-		rc = pclose(p);
-		(void)a;
-		printf("  --help: exit %d; lists --aworker-snapshot-fd: %s\n", WEXITSTATUS(rc),
-		       strstr(out, "--aworker-snapshot-fd N\tConfiguration snapshot of this worker") ? "yes" : "NO");
-		CHECK(WEXITSTATUS(rc) == 0);
-		CHECK(strstr(out, "--aworker-snapshot-fd N\tConfiguration snapshot of this worker"));
-	}
+	expect((struct w_case){ .label = "incarnation 5, the Supervisor expects 5", .text = v, .incarnation = 5,
+				.sup_incarnation = 5 }, AWORKER_EXIT_OK, true, "aworker inc 5: ");
+	expect((struct w_case){ .label = "incarnation 5, the Supervisor expects 6", .text = v, .incarnation = 5,
+				.sup_incarnation = 6 }, AWORKER_EXIT_LINK, true, NULL);
+	talloc_free(v);
 }
 
 int main(int argc, char **argv)
 {
 	char cmd[300];
 
-	g_bsc = argc > 1 ? argv[1] : "../../src/osmo-bsc/osmo-bsc";
 	ctx = talloc_named_const(NULL, 0, "aworker_worker_test");
 	msgb_talloc_ctx_init(ctx, 0);
 	osmo_init_logging2(ctx, &test_log_info);
@@ -842,29 +550,19 @@ int main(int argc, char **argv)
 	OSMO_ASSERT(osmo_ss7_init() == 0);
 	osmo_ss7_vty_init_asp(ctx);
 	osmo_sccp_vty_init();
-	aworker_pool_vty_init(ctx);
-	/* aworker_ipc_link_alloc() needs SIGPIPE ignored (the main process side here, as in osmo-bsc). */
+	aworker_vty_init(ctx);
 	signal(SIGPIPE, SIG_IGN);
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	snprintf(g_dir, sizeof(g_dir), "%s/aworker_worker.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
 	OSMO_ASSERT(mkdtemp(g_dir));
-	g_port = free_port();
-	do {
-		g_port2 = free_port();
-	} while (g_port2 == g_port);
+	g_port2 = free_port();
 	listen_peer();
 
 	part_w();
-	part_r1();
 
-	if (!failures) {
-		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
-		if (system(cmd)) {}
-	} else {
-		printf("files kept in %s\n", g_dir);
-	}
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
+	if (system(cmd)) {}
 	printf("%s\n", failures ? "FAILED" : "PASSED");
-	talloc_free(ctx);
 	return failures ? 1 : 0;
 }

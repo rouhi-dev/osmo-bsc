@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* X: the real bsc-aworker (argv[1]) as Supervisor, with two inline workers whose asps point at a free local port
+/* X: the real bsc-aworker (argv[1]) as Supervisor, with its worker, whose asp points at a free local port
  * nobody listens on. The BSC is scripted: in this process for most cases, and as a process of its own -- this very
  * program re-executed with --bsc-client -- where it must be stopped, killed or fenced. An operator is scripted in this
  * process. Nothing here needs privileges: a foreign peer uid is simulated with the Supervisor's peer-uid test hook. */
@@ -54,10 +54,10 @@
 #include <osmocom/vty/vty.h>
 
 #include <osmocom/bsc/aworker_canon.h>
+#include <osmocom/bsc/aworker_cfg.h>
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_log.h>
-#include <osmocom/bsc/aworker_pool.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/sock_diag.h>
@@ -300,23 +300,14 @@ static void write_cfg(const char *path, const char *sock, const char *extra)
 		"  local-ip 127.0.0.1\n"
 		"  role asp\n"
 		"  transport-role client\n"
-		"cs7 instance 1\n"
-		" point-code 0.23.4\n"
-		" asp asp-w1 %u 0 m3ua tcp\n"
-		"  remote-ip 127.0.0.1\n"
-		"  local-ip 127.0.0.1\n"
-		"  role asp\n"
-		"  transport-role client\n"
-		"a-worker-pool\n"
-		" workers 2\n"
-		" worker 0 cs7-instance 0\n"
-		" worker 1 cs7-instance 1\n"
+		"a-worker\n"
+		" cs7-instance 0\n"
 		" restart-delay 1\n"
 		" supervisor-socket %s\n"
 		" session-echo-interval 1\n"
 		" session-echo-misses 2\n"
 		" detach-release-timeout-ms 0\n"
-		"%s", port, port, sock, extra ? extra : "");
+		"%s", port, sock, extra ? extra : "");
 	OSMO_ASSERT(fclose(f) == 0);
 }
 
@@ -387,6 +378,7 @@ static void sup_stop(struct sup *s)
 
 struct cli {
 	struct aworker_ipc_link *link;
+	int sock;			/* its descriptor (owned by the link) */
 	unsigned int ready, closed;
 	struct aworker_ipc_link_close_info ci;
 	bool accepted, rejected, got_close;
@@ -395,13 +387,12 @@ struct cli {
 	uint8_t reject_reason, close_reason;
 	char text[AWORKER_IPC_MAX_TEXT + 1];
 	unsigned int n_up, n_down, n_state, n_result;
-	int up_fd[2];
-	uint32_t up_inc[2];
-	uint8_t down_reason[2];
-	unsigned int down_count[2];
-	uint8_t att[2];
-	uint8_t health[2];		/* WORKER_STATE's liveness (S3-1) */
-	unsigned int n_suspect[2];	/* WORKER_STATEs reporting SUSPECT */
+	int up_fd;
+	uint32_t up_inc;
+	uint8_t down_reason;
+	uint8_t att;
+	uint8_t health;
+	unsigned int n_suspect;		/* WORKER_STATEs reporting SUSPECT */
 	uint8_t op;
 	int32_t rc;
 };
@@ -415,7 +406,6 @@ static void c_ready(struct aworker_ipc_link *link, const struct aworker_ipc_hell
 static void c_rx(struct aworker_ipc_link *link, const struct aworker_ipc_msg *m)
 {
 	struct cli *c = aworker_ipc_link_get_priv(link);
-	unsigned int i;
 
 	switch (m->type) {
 	case AWORKER_IPC_MT_SESSION_ACCEPT:
@@ -433,32 +423,22 @@ static void c_rx(struct aworker_ipc_link *link, const struct aworker_ipc_msg *m)
 		c->close_reason = m->u.session_close.reason;
 		break;
 	case AWORKER_IPC_MT_WORKER_UP:
-		i = m->u.worker_up.worker_idx;
+		CHECK(m->u.worker_up.worker_idx == 0);
 		c->n_up++;
-		if (i < 2) {
-			if (c->up_fd[i] >= 0)
-				close(c->up_fd[i]);
-			c->up_fd[i] = aworker_ipc_link_take_fd(link);
-			c->up_inc[i] = m->u.worker_up.incarnation;
-		}
+		if (c->up_fd >= 0)
+			close(c->up_fd);
+		c->up_fd = aworker_ipc_link_take_fd(link);
+		c->up_inc = m->u.worker_up.incarnation;
 		break;
 	case AWORKER_IPC_MT_WORKER_DOWN:
-		i = m->u.worker_down.worker_idx;
 		c->n_down++;
-		if (i < 2) {
-			c->down_reason[i] = m->u.worker_down.reason;
-			c->down_count[i]++;
-		}
+		c->down_reason = m->u.worker_down.reason;
 		break;
 	case AWORKER_IPC_MT_WORKER_STATE:
-		i = m->u.worker_state.worker_idx;
 		c->n_state++;
-		if (i < 2) {
-			c->att[i] = m->u.worker_state.attach;
-			c->health[i] = m->u.worker_state.health;
-			if (m->u.worker_state.health == AWORKER_IPC_HEALTH_SUSPECT)
-				c->n_suspect[i]++;
-		}
+		c->att = m->u.worker_state.attach;
+		c->health = m->u.worker_state.health;
+		c->n_suspect += c->health == AWORKER_IPC_HEALTH_SUSPECT;
 		break;
 	case AWORKER_IPC_MT_OP_RESULT:
 		c->n_result++;
@@ -504,10 +484,11 @@ static bool cli_open(struct cli *c, const char *path)
 	int fd;
 
 	memset(c, 0, sizeof(*c));
-	c->up_fd[0] = c->up_fd[1] = -1;
+	c->up_fd = -1;
 	fd = sock_connect(path);
 	if (fd < 0)
 		return false;
+	c->sock = fd;
 	OSMO_ASSERT(aworker_ipc_link_alloc(&c->link, ctx, fd, &cfg, &c_ops, c) == 0);
 	return true;
 }
@@ -517,11 +498,9 @@ static void cli_free(struct cli *c)
 	if (c->link)
 		aworker_ipc_link_free(c->link);
 	c->link = NULL;
-	if (c->up_fd[0] >= 0)
-		close(c->up_fd[0]);
-	if (c->up_fd[1] >= 0)
-		close(c->up_fd[1]);
-	c->up_fd[0] = c->up_fd[1] = -1;
+	if (c->up_fd >= 0)
+		close(c->up_fd);
+	c->up_fd = -1;
 }
 
 /* SESSION_OPEN with doc (a memfd, sealed or not; doc_len as said) and version; wait for ACCEPT/REJECT. */
@@ -630,7 +609,7 @@ static void print_status(const char *what)
 		printf("    %s\n", l);
 }
 
-/* Data links to the workers over the WORKER_UP descriptors: both handshakes complete. */
+/* The data link to the worker over the WORKER_UP descriptor. */
 struct dl {
 	struct aworker_ipc_link *link;
 	unsigned int ready, closed;
@@ -655,58 +634,51 @@ static void d_closed(struct aworker_ipc_link *l, const struct aworker_ipc_link_c
 
 static const struct aworker_ipc_link_ops d_ops = { .ready_cb = d_ready, .rx_cb = d_rx, .closed_cb = d_closed };
 
-static void data_links(struct cli *c, struct dl d[2])
+static void data_link(struct cli *c, struct dl *d)
 {
-	unsigned int i;
+	struct aworker_ipc_link_cfg cfg = {
+		.role = AWORKER_IPC_ROLE_MAIN, .pid = (uint32_t)getpid(), .ident = "test-bsc", .log_cat = DLGLOBAL,
+		.classes = AWORKER_IPC_CLASS_DATA,
+		.id = { .boot_nonce = c->nonce, .incarnation = c->up_inc, .session_id = c->session_id },
+	};
 
-	for (i = 0; i < 2; i++) {
-		struct aworker_ipc_link_cfg cfg = {
-			.role = AWORKER_IPC_ROLE_MAIN, .worker_idx = i, .pid = (uint32_t)getpid(), .ident = "test-bsc",
-			.log_cat = DLGLOBAL, .classes = AWORKER_IPC_CLASS_DATA,
-			.id = { .boot_nonce = c->nonce, .incarnation = c->up_inc[i], .session_id = c->session_id },
-		};
-		memset(&d[i], 0, sizeof(d[i]));
-		OSMO_ASSERT(c->up_fd[i] >= 0);
-		OSMO_ASSERT(aworker_ipc_link_alloc(&d[i].link, ctx, c->up_fd[i], &cfg, &d_ops, &d[i]) == 0);
-		c->up_fd[i] = -1;
-	}
-	WAIT_FOR(d[0].ready && d[1].ready, 5000);
+	memset(d, 0, sizeof(*d));
+	OSMO_ASSERT(c->up_fd >= 0);
+	OSMO_ASSERT(aworker_ipc_link_alloc(&d->link, ctx, c->up_fd, &cfg, &d_ops, d) == 0);
+	c->up_fd = -1;
+	WAIT_FOR(d->ready, 5000);
 }
 
-static void data_free(struct dl d[2])
+static void data_free(struct dl *d)
 {
-	unsigned int i;
-	for (i = 0; i < 2; i++) {
-		if (d[i].link)
-			aworker_ipc_link_free(d[i].link);
-		d[i].link = NULL;
-	}
+	if (d->link)
+		aworker_ipc_link_free(d->link);
+	d->link = NULL;
 }
 
-/* A full session in this process: open, both WORKER_UPs and both ATTACHED. */
-static bool full_session(struct cli *c, struct dl d[2])
+/* A full session in this process: open, WORKER_UP and ATTACHED. */
+static bool full_session(struct cli *c, struct dl *d)
 {
 	if (!cli_open(c, g_sock))
 		return false;
 	session_open(c, g_doc, g_doc_len, g_doc_len, AWORKER_IPC_SESSION_VERSION, true);
-	WAIT_FOR(c->n_up == 2 || c->rejected || c->closed, 5000);
-	if (!c->accepted || c->n_up != 2)
+	WAIT_FOR(c->n_up == 1 || c->rejected || c->closed, 5000);
+	if (!c->accepted || c->n_up != 1)
 		return false;
-	data_links(c, d);
-	WAIT_FOR(c->att[0] == AWORKER_IPC_ATT_ATTACHED && c->att[1] == AWORKER_IPC_ATT_ATTACHED, 5000);
-	return d[0].ready && d[1].ready && c->att[0] == AWORKER_IPC_ATT_ATTACHED
-	       && c->att[1] == AWORKER_IPC_ATT_ATTACHED;
+	data_link(c, d);
+	WAIT_FOR(c->att == AWORKER_IPC_ATT_ATTACHED, 5000);
+	return d->ready && c->att == AWORKER_IPC_ATT_ATTACHED;
 }
 
-static void session_end(struct cli *c, struct dl d[2])
+static void session_end(struct cli *c, struct dl *d)
 {
 	struct msgb *msg;
 
 	OSMO_ASSERT(aworker_ipc_enc_session_close(ctx, &msg, AWORKER_IPC_CC_NORMAL) == 0);
 	aworker_ipc_link_send(c->link, msg, NULL);
-	/* The workers close their data links (DETACH from the Supervisor), while we still hold ours. */
-	WAIT_FOR(d[0].closed && d[1].closed, 5000);
-	CHECK(d[0].closed && d[1].closed);
+	/* The worker closes its data link (DETACH from the Supervisor), while we still hold ours. */
+	WAIT_FOR(d->closed, 5000);
+	CHECK(d->closed);
 	data_free(d);
 	cli_free(c);
 }
@@ -715,14 +687,14 @@ static void session_end(struct cli *c, struct dl d[2])
  * The BSC as a process of its own (--bsc-client)
  ***********************************************************************/
 
-/* Child: open a session on argv sock with the document file docfile, make both data links, report on fd report
- * "ACCEPT <session> <ino0> <ino1>\n" (the BSC ends' socket inodes), then serve forever (ECHO is answered by the
+/* Child: open a session on argv sock with the document file docfile, make the data link, report on fd report
+ * "ACCEPT <session> <ino>\n" (the BSC end's socket inode), then serve forever (ECHO is answered by the
  * link). On a refusal: "REJECT <reason>\n" and exit. */
 static int bsc_client_main(const char *sock, const char *docfile, int report)
 {
 	struct cli c;
-	struct dl d[2];
-	struct stat st0, st1;
+	struct dl d;
+	struct stat st0;
 	char line[128];
 	char *doc;
 	int fd;
@@ -741,11 +713,10 @@ static int bsc_client_main(const char *sock, const char *docfile, int report)
 		OSMO_ASSERT(write(report, line, strlen(line)) > 0);
 		return 1;
 	}
-	WAIT_FOR(c.n_up == 2, 5000);
-	OSMO_ASSERT(c.n_up == 2 && fstat(c.up_fd[0], &st0) == 0 && fstat(c.up_fd[1], &st1) == 0);
-	data_links(&c, d);
-	snprintf(line, sizeof(line), "ACCEPT %u %lu %lu\n", c.session_id, (unsigned long)st0.st_ino,
-		 (unsigned long)st1.st_ino);
+	WAIT_FOR(c.n_up == 1, 5000);
+	OSMO_ASSERT(c.n_up == 1 && fstat(c.up_fd, &st0) == 0);
+	data_link(&c, &d);
+	snprintf(line, sizeof(line), "ACCEPT %u %lu\n", c.session_id, (unsigned long)st0.st_ino);
 	OSMO_ASSERT(write(report, line, strlen(line)) > 0);
 	while (1)
 		osmo_select_main(0);
@@ -755,7 +726,7 @@ static int bsc_client_main(const char *sock, const char *docfile, int report)
 struct bsc {
 	pid_t pid;
 	uint32_t session;
-	unsigned long ino[2];
+	unsigned long ino;
 	bool accepted;
 };
 
@@ -794,7 +765,7 @@ static void bsc_spawn(struct bsc *b)
 	}
 	close(p[0]);
 	line[n > 0 ? n : 0] = '\0';
-	b->accepted = sscanf(line, "ACCEPT %u %lu %lu", &b->session, &b->ino[0], &b->ino[1]) == 3;
+	b->accepted = sscanf(line, "ACCEPT %u %lu", &b->session, &b->ino) == 2;
 }
 
 static void bsc_kill(struct bsc *b)
@@ -821,22 +792,22 @@ static void x_socket(void)
 	char hookbuf[48];
 	struct cli c;
 
-	printf("X1: the socket (N5)\n");
+	printf("X1: the socket\n");
 	sup_start(&s1, g_cfg, "x1", NULL);
 	WAIT_FOR(stat(g_sock, &st) == 0, 10000);
 	CHECK(stat(g_sock, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
 	snprintf(d2, sizeof(d2), "%s.lock", g_sock);
 	CHECK(stat(d2, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
 	printf("  socket mode 0600, lock file 0600\n");
-	CHECK(wait_status("worker 1: READY", 15000));
+	CHECK(wait_status("worker: READY", 15000));
 
-	/* a second Supervisor on the same socket: refused before it starts any worker */
+	/* a second Supervisor on the same socket: refused before it starts a worker */
 	sup_start(&s2, g_cfg, "x1-second", NULL);
 	CHECK(sup_wait(&s2, 10000) == 1);
 	CHECK(file_has(s2.log, "is held by another process: another Supervisor uses this socket"));
 	CHECK(!file_has(s2.log, "started '"));
-	printf("  a second Supervisor on the same socket exits 1 before starting workers\n");
-	CHECK(status_has("worker 0: READY"));
+	printf("  a second Supervisor on the same socket exits 1 before starting a worker\n");
+	CHECK(status_has("worker: READY"));
 	sup_stop(&s1);
 	CHECK(stat(g_sock, &st) < 0 && errno == ENOENT);
 	snprintf(d2, sizeof(d2), "%s.lock", g_sock);
@@ -901,22 +872,21 @@ static void x_socket(void)
 static void x_admission(struct sup *s)
 {
 	struct cli c, c2;
-	struct dl d[2];
+	struct dl d;
 	char *bad;
 	unsigned int i, base;
 
-	printf("X3: SESSION_OPEN admitted: ACCEPT, WORKER_UP per worker, data links, ATTACHED\n");
-	CHECK(full_session(&c, d));
-	printf("  session %u, boot nonce %s, WORKER_UP %u, incarnations %u/%u, attached %s/%s\n", c.session_id,
-	       c.nonce ? "set" : "0", c.n_up, c.up_inc[0], c.up_inc[1], aworker_ipc_attach_state_name(c.att[0]),
-	       aworker_ipc_attach_state_name(c.att[1]));
+	printf("X3: SESSION_OPEN admitted: ACCEPT, WORKER_UP, data link, ATTACHED\n");
+	CHECK(full_session(&c, &d));
+	printf("  session %u, boot nonce %s, WORKER_UP %u, incarnation %u, %s\n", c.session_id, c.nonce ? "set" : "0", c.n_up,
+	       c.up_inc, aworker_ipc_attach_state_name(c.att));
 	{
-		/* an SCCP user over worker 1's data link */
+		/* an SCCP user over the data link */
 		struct msgb *msg;
-		OSMO_ASSERT(aworker_ipc_enc_user_bind(ctx, &msg, 1, 1, 254, "msc-1") == 0);
-		CHECK(aworker_ipc_link_send(d[1].link, msg, NULL) == 0);
+		OSMO_ASSERT(aworker_ipc_enc_user_bind(ctx, &msg, 1, 0, 254, "msc-0") == 0);
+		CHECK(aworker_ipc_link_send(d.link, msg, NULL) == 0);
 		pump_ms(200);
-		CHECK(!d[1].closed);
+		CHECK(!d.closed);
 	}
 	print_status("STATUS");
 
@@ -926,7 +896,7 @@ static void x_admission(struct sup *s)
 	printf("  second BSC: %s (%s)\n", aworker_ipc_reject_reason_name(c2.reject_reason), c2.text);
 	CHECK(c2.rejected && c2.reject_reason == AWORKER_IPC_REJ_BUSY);
 	cli_free(&c2);
-	session_end(&c, d);
+	session_end(&c, &d);
 	CHECK(wait_status("session: CLOSED", 5000));
 
 	CHECK(cli_open(&c2, g_sock));
@@ -952,7 +922,7 @@ static void x_admission(struct sup *s)
 	CHECK(cli_open(&c2, g_sock));
 	session_open(&c2, bad, g_doc_len, g_doc_len, AWORKER_IPC_SESSION_VERSION, true);
 	printf("  another configuration: %s (%s)\n", aworker_ipc_reject_reason_name(c2.reject_reason), c2.text);
-	CHECK(c2.rejected && c2.reject_reason == AWORKER_IPC_REJ_CONFIG_MISMATCH && strstr(c2.text, "line 8, part P"));
+	CHECK(c2.rejected && c2.reject_reason == AWORKER_IPC_REJ_CONFIG_MISMATCH && strstr(c2.text, "part P (a-worker)"));
 	cli_free(&c2);
 	talloc_free(bad);
 
@@ -1002,19 +972,19 @@ static void x_admission(struct sup *s)
 
 	printf("X6: session ids are never reused; 100 attach/detach cycles leave the Supervisor's descriptors as they"
 	       " were\n");
-	CHECK(full_session(&c, d));
+	CHECK(full_session(&c, &d));
 	printf("  next session: %u\n", c.session_id);
 	CHECK(c.session_id == 2);
-	session_end(&c, d);
+	session_end(&c, &d);
 	CHECK(wait_status("session: CLOSED", 5000));
 	pump_ms(200);
 	base = fds_of(s->pid);
 	for (i = 0; i < 100; i++) {
-		if (!full_session(&c, d)) {
+		if (!full_session(&c, &d)) {
 			CHECK(0);
 			break;
 		}
-		session_end(&c, d);
+		session_end(&c, &d);
 		WAIT_FOR(status_has("session: CLOSED"), 5000);
 	}
 	pump_ms(200);
@@ -1028,16 +998,15 @@ static void x_unresponsive(void)
 	struct bsc b;
 	struct cli c2;
 
-	printf("X7: an UNRESPONSIVE BSC: nothing happens to the workers, and no second BSC is admitted\n");
+	printf("X7: an UNRESPONSIVE BSC: nothing happens to the worker, and no second BSC is admitted\n");
 	bsc_spawn(&b);
 	CHECK(b.accepted);
-	CHECK(wait_status("worker 1: READY, incarnation 1, attached", 5000));
+	CHECK(wait_status("worker: READY, incarnation 1, attached", 5000));
 	kill(b.pid, SIGSTOP);
 	CHECK(wait_status("session: UNRESPONSIVE", 6000));
 	pump_ms(3000);	/* well past session-echo-misses */
 	CHECK(status_has("session: UNRESPONSIVE"));
-	CHECK(status_has("worker 0: READY, incarnation 1, attached"));
-	CHECK(status_has("worker 1: READY, incarnation 1, attached"));
+	CHECK(status_has("worker: READY, incarnation 1, attached"));
 	CHECK(cli_open(&c2, g_sock));
 	session_open(&c2, g_doc, g_doc_len, g_doc_len, AWORKER_IPC_SESSION_VERSION, true);
 	printf("  second BSC while UNRESPONSIVE: %s (%s)\n", aworker_ipc_reject_reason_name(c2.reject_reason), c2.text);
@@ -1048,6 +1017,28 @@ static void x_unresponsive(void)
 	CHECK(wait_status("session: ACTIVE", 5000));
 	printf("  answering again: ACTIVE\n");
 	bsc_kill(&b);
+	CHECK(wait_status("session: CLOSED", 5000));
+}
+
+/* A BSC that reads nothing for long must not have ECHOs pile up on its connection: they would fill the transmit queue
+ * in the end, and the full queue would close the link -- the session of a BSC that is still there. */
+static void x_unresponsive_queue(void)
+{
+	struct cli c;
+	struct dl d;
+	char buf[8192];
+	unsigned int n = 0;
+
+	printf("X7b: ECHOs do not pile up while the BSC does not read\n");
+	CHECK(full_session(&c, &d));
+	usleep(4500 * 1000);	/* our event loop stands still: 'session-echo-interval 1' */
+	while (recv(c.sock, buf, sizeof(buf), MSG_DONTWAIT) > 0)
+		n++;
+	printf("  after 4.5 s: %s\n", n == 1 ? "one record waiting" : "SEVERAL RECORDS (or none) WAITING");
+	CHECK(n == 1);
+	CHECK(status_has("session: UNRESPONSIVE"));
+	data_free(&d);
+	cli_free(&c);
 	CHECK(wait_status("session: CLOSED", 5000));
 }
 
@@ -1063,7 +1054,7 @@ static void x_fence(void)
 	CHECK(wait_status("fencing available", 3000));
 	rc = op(g_sock, AWORKER_IPC_OP_FENCE_SESSION, 0, t, sizeof(t));
 	/* Either the pidfd reports the exit first, or the dead BSC's EOF on the session socket arrives first: both
-	 * close the session (SUP 9.1: "FENCE, then EOF before the pidfd reports: CLOSING"). */
+	 * close the session . */
 	printf("  FENCE_SESSION: rc %d, %s\n", rc, strstr(t, "exit confirmed") || strstr(t, "connection to the BSC: EOF")
 	       ? "fenced (exit confirmed, or its EOF first)" : t);
 	CHECK(rc == 0 && (strstr(t, "exit confirmed") || strstr(t, "connection to the BSC: EOF")));
@@ -1084,54 +1075,46 @@ static void x_eof(void)
 {
 	struct sup sup, *s = &sup;
 	pid_t who[4];
-	unsigned long wino[2];
+	unsigned long wino;
 	struct timespec t0;
-	unsigned int i, n, ms;
+	unsigned int n, ms;
 	struct bsc b;
 	char line[160];
 
-	printf("X9: the BSC is SIGKILLed: each worker sees EOF on its data link by itself (DETACH delayed by 3 s)\n");
+	printf("X9: the BSC is SIGKILLed: the worker sees EOF on its data link by itself (DETACH delayed by 3 s)\n");
 	sup_start(s, g_cfg, "x9", (const char *const[]){ "detach-delay-ms=3000", NULL });
-	CHECK(wait_status("worker 1: READY", 15000));
+	CHECK(wait_status("worker: READY", 15000));
 	bsc_spawn(&b);
 	CHECK(b.accepted);
-	CHECK(wait_status("worker 1: READY, incarnation 1, attached", 5000));
-	for (i = 0; i < 2; i++) {
-		struct aworker_pool_worker_info dummy;
-		(void)dummy;
-		/* the BSC end: only the BSC process holds it (the Supervisor closed its copy) */
-		n = holders(b.ino[i], who, 4);
-		CHECK(n == 1 && who[0] == b.pid);
-		/* the worker end: only one process holds it, not the Supervisor and not the BSC */
-		wino[i] = peer_inode(b.ino[i]);
-		CHECK(wino[i] != 0);
-		n = holders(wino[i], who, 4);
-		CHECK(n == 1 && who[0] != b.pid && who[0] != s->pid);
-		printf("  worker %u: its data endpoint is held by %u process (the worker), the BSC end by the BSC only\n",
-		       i, n);
-	}
+	CHECK(wait_status("worker: READY, incarnation 1, attached", 5000));
+	/* the BSC end: only the BSC process holds it (the Supervisor closed its copy) */
+	n = holders(b.ino, who, 4);
+	CHECK(n == 1 && who[0] == b.pid);
+	/* the worker end: only one process holds it, not the Supervisor and not the BSC */
+	wino = peer_inode(b.ino);
+	CHECK(wino != 0);
+	n = holders(wino, who, 4);
+	CHECK(n == 1 && who[0] != b.pid && who[0] != s->pid);
+	printf("  the worker's data endpoint is held by %u process (the worker), the BSC end by the BSC only\n", n);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	bsc_kill(&b);
-	WAIT_FOR(file_count(s->log, "detached itself from session") >= 2, 2500);
+	WAIT_FOR(file_count(s->log, "detached from session 1 (data-eof): window") >= 1, 2500);
 	ms = ms_since(&t0);
-	for (i = 0; i < 2; i++) {
-		snprintf(line, sizeof(line), "worker %u detached itself from session %u: data-eof", i, b.session);
-		CHECK(file_has(s->log, line));
-	}
-	printf("  both workers reported data-eof %s (the delayed DETACH was not needed)\n",
+	snprintf(line, sizeof(line), "the worker's STATE: session %u detached (data-eof)", b.session);
+	CHECK(file_has(s->log, line));
+	printf("  the worker reported data-eof %s (the delayed DETACH was not needed)\n",
 	       ms < 2500 ? "within 2.5 s" : "TOO LATE");
 	CHECK(ms < 2500);
 	CHECK(wait_status("session: CLOSED", 3000));
-	for (i = 0; i < 2; i++)
-		CHECK(holders(wino[i], who, 4) == 0);
+	CHECK(holders(wino, who, 4) == 0);
 	printf("  afterwards nobody holds either end\n");
 
-	printf("X9b: SESSION_OPEN while the last session is CLOSING (its DETACHes delayed): busy\n");
+	printf("X9b: SESSION_OPEN while the last session is CLOSING (its DETACH delayed): busy\n");
 	{
 		struct cli c, c2;
-		struct dl d[2];
+		struct dl d;
 		struct msgb *msg;
-		CHECK(full_session(&c, d));
+		CHECK(full_session(&c, &d));
 		OSMO_ASSERT(aworker_ipc_enc_session_close(ctx, &msg, AWORKER_IPC_CC_NORMAL) == 0);
 		aworker_ipc_link_send(c.link, msg, NULL);
 		CHECK(wait_status("session: CLOSING", 2000));
@@ -1141,13 +1124,13 @@ static void x_eof(void)
 		       strstr(c2.text, "CLOSING") ? "the last session is CLOSING" : c2.text);
 		CHECK(c2.rejected && c2.reject_reason == AWORKER_IPC_REJ_BUSY && strstr(c2.text, "CLOSING"));
 		cli_free(&c2);
-		/* the delayed DETACHes end it */
-		WAIT_FOR(d[0].closed && d[1].closed, 6000);
-		CHECK(d[0].closed && d[1].closed);
+		/* the delayed DETACH ends it */
+		WAIT_FOR(d.closed, 6000);
+		CHECK(d.closed);
 		CHECK(wait_status("session: CLOSED", 3000));
-		data_free(d);
+		data_free(&d);
 		cli_free(&c);
-		printf("  then the delayed DETACHes close the workers' data links: CLOSED\n");
+		printf("  then the delayed DETACH closes the worker's data link: CLOSED\n");
 	}
 	sup_stop(s);
 }
@@ -1155,94 +1138,86 @@ static void x_eof(void)
 static void x_worker_loss(void)
 {
 	struct cli c;
-	struct dl d[2];
+	struct dl d;
 	char t[AWORKER_IPC_MAX_TEXT + 1], *p;
 	long wpid = 0;
 
-	printf("X10: a worker lost: WORKER_DOWN for it only; its replacement is attached again\n");
-	CHECK(full_session(&c, d));
+	printf("X10: a worker lost: WORKER_DOWN; its replacement is attached again\n");
+	CHECK(full_session(&c, &d));
 	op(g_sock, AWORKER_IPC_OP_STATUS, 0, t, sizeof(t));
-	p = strstr(t, "worker 1: READY, pid ");
-	CHECK(p && sscanf(p + 21, "%ld", &wpid) == 1);
+	p = strstr(t, "worker: READY, pid ");
+	CHECK(p && sscanf(p + 19, "%ld", &wpid) == 1);
 	if (wpid > 1)
 		kill(wpid, SIGKILL);
-	WAIT_FOR(c.n_down >= 1 && c.n_up >= 3, 8000);
-	printf("  WORKER_DOWN: worker 0 %u, worker 1 %u (%s); WORKER_UP for worker 1 incarnation %u\n", c.down_count[0],
-	       c.down_count[1], c.down_count[1] ? (c.down_reason[1] == AWORKER_IPC_DOWN_LOST ? "lost" : "other") : "-",
-	       c.up_inc[1]);
-	CHECK(c.down_count[0] == 0 && c.down_count[1] == 1 && c.down_reason[1] == AWORKER_IPC_DOWN_LOST);
-	CHECK(c.n_up == 3 && c.up_inc[1] == 2);
-	CHECK(!d[0].closed);
+	WAIT_FOR(c.n_down >= 1 && c.n_up >= 2, 8000);
+	printf("  WORKER_DOWN: %u (%s); WORKER_UP for incarnation %u\n", c.n_down,
+	       c.n_down && c.down_reason == AWORKER_IPC_DOWN_LOST ? "lost" : "other", c.up_inc);
+	CHECK(c.n_down == 1 && c.down_reason == AWORKER_IPC_DOWN_LOST);
+	CHECK(c.n_up == 2 && c.up_inc == 2);
 	CHECK(status_has("session: ACTIVE"));
-	CHECK(wait_status("worker 1: READY, incarnation 2, attached", 5000));
-	CHECK(status_has("worker 0: READY, incarnation 1, attached"));
-	session_end(&c, d);
+	CHECK(wait_status("worker: READY, incarnation 2, attached", 5000));
+	session_end(&c, &d);
 	CHECK(wait_status("session: CLOSED", 5000));
 }
 
-/* S3-1, worker ECHO with the real Supervisor and real workers: a worker that hangs (SIGSTOP) but stays alive is
+/* S3-1, worker ECHO with the real Supervisor and its real worker: a worker that hangs (SIGSTOP) but stays alive is
  * found by its missing ECHO answers -- SUSPECT at the first (WORKER_STATE to the BSC), lost at echo-misses (3, every
- * 2 s: 6-8 s after it stopped) -- and replaced like any lost worker; the other worker and the session go on. */
+ * 2 s: 6-8 s after it stopped) -- and replaced like any lost worker; the session goes on. */
 static void x_worker_hung(void)
 {
 	struct cli c;
-	struct dl d[2];
+	struct dl d;
 	char t[AWORKER_IPC_MAX_TEXT + 1], *p;
-	long wpid = 0, w0pid = 0;
+	long wpid = 0;
 	struct timespec t0;
 	unsigned int ms_suspect = 0, ms_down = 0;
 	uint32_t inc1;
 	char want[96];
 
-	printf("X10b: a hung worker (SIGSTOP): SUSPECT, then lost (liveness) and replaced; nothing else is affected\n");
-	CHECK(full_session(&c, d));
+	printf("X10b: a hung worker (SIGSTOP): SUSPECT, then lost (liveness) and replaced; the session goes on\n");
+	CHECK(full_session(&c, &d));
 	op(g_sock, AWORKER_IPC_OP_STATUS, 0, t, sizeof(t));
-	p = strstr(t, "worker 1: READY, pid ");
-	CHECK(p && sscanf(p + 21, "%ld", &wpid) == 1);
-	p = strstr(t, "worker 0: READY, pid ");
-	CHECK(p && sscanf(p + 21, "%ld", &w0pid) == 1);
-	CHECK(c.n_suspect[0] == 0 && c.n_suspect[1] == 0);
-	inc1 = c.up_inc[1];
+	p = strstr(t, "worker: READY, pid ");
+	CHECK(p && sscanf(p + 19, "%ld", &wpid) == 1);
+	CHECK(c.n_suspect == 0);
+	inc1 = c.up_inc;
 	/* let ECHOs be answered first: the worker is fine */
 	pump_ms(2500);
-	CHECK(status_has("worker 1: READY") && !status_has("SUSPECT") && !status_has("no ECHO answered yet"));
+	CHECK(status_has("worker: READY") && !status_has("SUSPECT") && !status_has("no ECHO answered yet"));
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	if (wpid > 1)
 		kill(wpid, SIGSTOP);
-	WAIT_FOR(c.n_suspect[1] >= 1, 6000);
+	WAIT_FOR(c.n_suspect >= 1, 6000);
 	ms_suspect = ms_since(&t0);
-	CHECK(c.n_suspect[1] == 1 && c.health[1] == AWORKER_IPC_HEALTH_SUSPECT && c.down_count[1] == 0);
-	CHECK(status_has("attached session") && strstr(t, "worker 1"));
+	CHECK(c.n_suspect == 1 && c.health == AWORKER_IPC_HEALTH_SUSPECT && c.n_down == 0);
+	CHECK(status_has("attached session"));
 	op(g_sock, AWORKER_IPC_OP_STATUS, 0, t, sizeof(t));
 	CHECK(strstr(t, "liveness SUSPECT") != NULL);
-	printf("  WORKER_STATE to the BSC: worker 1 SUSPECT %s; STATUS shows it; no WORKER_DOWN yet\n",
+	printf("  WORKER_STATE to the BSC: SUSPECT %s; STATUS shows it; no WORKER_DOWN yet\n",
 	       ms_suspect >= 1900 && ms_suspect <= 4500 ? "2-4 s after it stopped" : "OUTSIDE 2-4 s");
 	CHECK(ms_suspect >= 1900 && ms_suspect <= 4500);
-	WAIT_FOR(c.down_count[1] >= 1, 9000);
+	WAIT_FOR(c.n_down >= 1, 9000);
 	ms_down = ms_since(&t0);
-	CHECK(c.down_count[1] == 1 && c.down_reason[1] == AWORKER_IPC_DOWN_LOST);
-	printf("  WORKER_DOWN(lost) for worker 1 %s\n",
+	CHECK(c.n_down == 1 && c.down_reason == AWORKER_IPC_DOWN_LOST);
+	printf("  WORKER_DOWN(lost) %s\n",
 	       ms_down >= 5900 && ms_down <= 8500 ? "6-8 s after it stopped" : "OUTSIDE 6-8 s");
 	CHECK(ms_down >= 5900 && ms_down <= 8500);
-	WAIT_FOR(c.n_up >= 3, 8000);
-	CHECK(c.n_up == 3 && c.up_inc[1] == inc1 + 1);
-	snprintf(want, sizeof(want), "worker 1: READY, incarnation %u, attached", inc1 + 1);
+	WAIT_FOR(c.n_up >= 2, 8000);
+	CHECK(c.n_up == 2 && c.up_inc == inc1 + 1);
+	snprintf(want, sizeof(want), "worker: READY, incarnation %u, attached", inc1 + 1);
 	CHECK(wait_status(want, 5000));
 	CHECK(kill(wpid, 0) < 0 && errno == ESRCH);
 	printf("  the stopped process was killed and collected; WORKER_UP for its replacement (incarnation +1), attached\n");
-	op(g_sock, AWORKER_IPC_OP_STATUS, 0, t, sizeof(t));
-	p = strstr(t, "worker 0: READY, pid ");
-	CHECK(p && atol(p + 21) == w0pid && c.down_count[0] == 0 && c.n_suspect[0] == 0 && !d[0].closed);
 	CHECK(status_has("session: ACTIVE") && !status_has("UNRESPONSIVE"));
-	printf("  worker 0: same pid, never SUSPECT, its data link open; the session ACTIVE (never UNRESPONSIVE)\n");
-	session_end(&c, d);
+	printf("  the session stayed ACTIVE (never UNRESPONSIVE)\n");
+	session_end(&c, &d);
 	CHECK(wait_status("session: CLOSED", 5000));
 }
 
 static void x_races(struct sup *s)
 {
 	struct cli c;
-	struct dl d[2];
+	struct dl d;
 	struct msgb *msg;
 	char t[AWORKER_IPC_MAX_TEXT + 1];
 	unsigned int before;
@@ -1251,13 +1226,13 @@ static void x_races(struct sup *s)
 	before = 0;
 	op(g_sock, AWORKER_IPC_OP_STATUS, 0, t, sizeof(t));
 	CHECK(strstr(t, "CLOSING entered: ") && sscanf(strstr(t, "CLOSING entered: ") + 17, "%u", &before) == 1);
-	CHECK(full_session(&c, d));
+	CHECK(full_session(&c, &d));
 	OSMO_ASSERT(aworker_ipc_enc_session_close(ctx, &msg, AWORKER_IPC_CC_NORMAL) == 0);
 	aworker_ipc_link_send(c.link, msg, NULL);
 	pump_ms(1);
 	cli_free(&c);
-	WAIT_FOR(d[0].closed && d[1].closed, 5000);
-	data_free(d);
+	WAIT_FOR(d.closed, 5000);
+	data_free(&d);
 	CHECK(wait_status("session: CLOSED", 5000));
 	snprintf(t, sizeof(t), "CLOSING entered: %u", before + 1);
 	CHECK(status_has(t));
@@ -1278,7 +1253,7 @@ static void x_fence_variants(void)
 	/* A kernel without pidfds (< 5.3, e.g. Ubuntu 18.04's 4.15): the BSC's pid + start time identify it. */
 	printf("X12: fencing without a pidfd: SIGKILL by pid + start time, exit confirmed\n");
 	sup_start(&s, g_cfg, "x12", no_pidfd);
-	CHECK(wait_status("worker 1: READY", 15000));
+	CHECK(wait_status("worker: READY", 15000));
 	bsc_spawn(&b);
 	CHECK(b.accepted);
 	CHECK(wait_status("fencing available", 3000));
@@ -1293,7 +1268,7 @@ static void x_fence_variants(void)
 
 	printf("X12b: fencing refused with neither a pidfd nor a start time: the session is left as it is\n");
 	sup_start(&s, g_cfg, "x12b", no_identity);
-	CHECK(wait_status("worker 1: READY", 15000));
+	CHECK(wait_status("worker: READY", 15000));
 	bsc_spawn(&b);
 	CHECK(b.accepted);
 	CHECK(status_has("fencing unavailable"));
@@ -1307,7 +1282,7 @@ static void x_fence_variants(void)
 
 	printf("X13: fencing not confirmed: FENCE_FAILED, nothing admitted\n");
 	sup_start(&s, g_cfg, "x13", no_signal);
-	CHECK(wait_status("worker 1: READY", 15000));
+	CHECK(wait_status("worker: READY", 15000));
 	bsc_spawn(&b);
 	CHECK(b.accepted);
 	rc = op(g_sock, AWORKER_IPC_OP_FENCE_SESSION, 0, t, sizeof(t));
@@ -1330,19 +1305,19 @@ static void x_shutdown(void)
 	char t[AWORKER_IPC_MAX_TEXT + 1];
 	struct sup s;
 	struct cli c;
-	struct dl d[2];
+	struct dl d;
 	struct stat st;
 	int rc;
 
-	printf("X14: operator RESET_WORKER and POOL_SHUTDOWN; the BSC is told\n");
+	printf("X14: operator RESET_WORKER and shutdown; the BSC is told\n");
 	sup_start(&s, g_cfg, "x14", NULL);
-	CHECK(wait_status("worker 1: READY", 15000));
+	CHECK(wait_status("worker: READY", 15000));
 	rc = op(g_sock, AWORKER_IPC_OP_RESET_WORKER, 0, t, sizeof(t));
-	printf("  RESET_WORKER 0: rc %d (%s)\n", rc, t);
+	printf("  RESET_WORKER: rc %d (%s)\n", rc, t);
 	CHECK(rc == -EBUSY);
-	CHECK(full_session(&c, d));
+	CHECK(full_session(&c, &d));
 	rc = op(g_sock, AWORKER_IPC_OP_POOL_SHUTDOWN, 0, t, sizeof(t));
-	printf("  POOL_SHUTDOWN: rc %d (%s)\n", rc, t);
+	printf("  shutdown: rc %d (%s)\n", rc, t);
 	CHECK(rc == 0);
 	WAIT_FOR(c.got_close, 5000);
 	printf("  the BSC got SESSION_CLOSE(%s)\n", c.got_close && c.close_reason == AWORKER_IPC_CC_SHUTDOWN
@@ -1351,7 +1326,7 @@ static void x_shutdown(void)
 	rc = sup_wait(&s, 15000);
 	printf("  the Supervisor exits %d; socket %s\n", rc, stat(g_sock, &st) < 0 ? "removed" : "STILL THERE");
 	CHECK(rc == 0 && stat(g_sock, &st) < 0);
-	data_free(d);
+	data_free(&d);
 	cli_free(&c);
 }
 
@@ -1403,17 +1378,16 @@ static void x_cli(void)
 
 	printf("X15: the operator client, bsc-aworker --control\n");
 	sup_start(&s, g_cfg, "x15", NULL);
-	CHECK(wait_status("worker 1: READY", 15000));
+	CHECK(wait_status("worker: READY", 15000));
 	rc = cli(g_sock, "status", NULL, out, sizeof(out), err, sizeof(err));
-	printf("  status: exit %d, %s\n", rc, strstr(out, "pool: 2 worker(s)\nsession: NONE") ? "pool and session shown"
-	       : out);
-	CHECK(rc == 0 && strstr(out, "pool: 2 worker(s)\nsession: NONE") && strstr(out, "worker 1: READY"));
-	rc = cli(g_sock, "reset-worker", "0", out, sizeof(out), err, sizeof(err));
-	printf("  reset-worker 0: exit %d (%s)\n", rc, strstr(err, "not FAILED") ? "not FAILED" : err);
+	printf("  status: exit %d, %s\n", rc, strstr(out, "session: NONE") ? "session shown" : out);
+	CHECK(rc == 0 && strstr(out, "session: NONE") && strstr(out, "worker: READY"));
+	rc = cli(g_sock, "reset-worker", NULL, out, sizeof(out), err, sizeof(err));
+	printf("  reset-worker: exit %d (%s)\n", rc, strstr(err, "not FAILED") ? "not FAILED" : err);
 	CHECK(rc == 1 && strstr(err, "not FAILED"));
-	rc = cli(g_sock, "reset-worker", "16", out, sizeof(out), err, sizeof(err));
-	printf("  reset-worker 16: exit %d\n", rc);
-	CHECK(rc == 2 && strstr(err, "needs a worker index"));
+	rc = cli(g_sock, "reset-worker", "0", out, sizeof(out), err, sizeof(err));
+	printf("  reset-worker 0: exit %d (it takes no argument)\n", rc);
+	CHECK(rc == 2 && strstr(err, "takes no argument"));
 	rc = cli(g_sock, "write-config", NULL, out, sizeof(out), err, sizeof(err));
 	printf("  write-config: exit %d (no such operation)\n", rc);
 	CHECK(rc == 2 && strstr(err, "unknown operation"));
@@ -1421,9 +1395,9 @@ static void x_cli(void)
 	rc = cli(miss, "status", NULL, out, sizeof(out), err, sizeof(err));
 	printf("  no Supervisor at the path: exit %d\n", rc);
 	CHECK(rc == 2 && strstr(err, "cannot connect"));
-	rc = cli(g_sock, "pool-shutdown", NULL, out, sizeof(out), err, sizeof(err));
-	printf("  pool-shutdown: exit %d (%s); Supervisor exit %d\n", rc, out[0] ? "answered" : err, sup_wait(&s, 15000));
-	CHECK(rc == 0 && strstr(out, "shutting the pool down"));
+	rc = cli(g_sock, "shutdown", NULL, out, sizeof(out), err, sizeof(err));
+	printf("  shutdown: exit %d (%s); Supervisor exit %d\n", rc, out[0] ? "answered" : err, sup_wait(&s, 15000));
+	CHECK(rc == 0 && strstr(out, "shutting down"));
 
 	snprintf(hookbuf, sizeof(hookbuf), "peer-uid=%u", (unsigned int)geteuid() + 1);
 	sup_start(&s, g_cfg, "x15-uid", peer_hook);
@@ -1478,11 +1452,11 @@ int main(int argc, char **argv)
 	OSMO_ASSERT(osmo_ss7_init() == 0);
 	osmo_ss7_vty_init_asp(ctx);
 	osmo_sccp_vty_init();
-	aworker_pool_vty_init(ctx);
-	OSMO_ASSERT(aworker_pool_supervisor_read_config(g_cfg) == 0);
+	aworker_vty_init(ctx);
+	OSMO_ASSERT(aworker_cfg_read_supervisor(g_cfg) == 0);
 	{
 		char why[200];
-		g_doc = aworker_pool_canon_document(ctx, &g_doc_len, why, sizeof(why));
+		g_doc = aworker_cfg_canon_document(ctx, &g_doc_len, why, sizeof(why));
 		OSMO_ASSERT(g_doc);
 	}
 	log_set_log_level(osmo_stderr_target, LOGL_FATAL);
@@ -1490,10 +1464,11 @@ int main(int argc, char **argv)
 	x_socket();
 
 	sup_start(&s, g_cfg, "main", NULL);
-	CHECK(wait_status("worker 1: READY", 15000));
+	CHECK(wait_status("worker: READY", 15000));
 	print_status("STATUS before any session");
 	x_admission(&s);
 	x_unresponsive();
+	x_unresponsive_queue();
 	x_fence();
 	x_worker_loss();
 	x_worker_hung();

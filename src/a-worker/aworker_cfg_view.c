@@ -1,4 +1,4 @@
-/* A-worker pool: process-specific views of osmo-bsc.cfg (see aworker_cfg_view.h) */
+/* A-worker: process-specific views of osmo-bsc.cfg (see aworker_cfg_view.h) */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -135,42 +135,18 @@ static void note_transport(struct aworker_cfg_cs7 *c, const char *kw, unsigned i
 		c->proto_conflict = true;
 }
 
-/* A command of the 'a-worker-pool' node: record workers and the per-worker declarations. */
-static void note_pool_cmd(struct aworker_cfg_model *m, vector v, unsigned int lineno)
+/* A command of the 'a-worker' node: which cs7 instance the worker owns, the last command counting as in the VTY. */
+static void note_aworker_cmd(struct aworker_cfg_model *m, vector v, unsigned int lineno)
 {
-	long idx;
-
-	if (tok_is(v, 0, "workers")) {
-		long n = tok_num(v, 1);
-		if (n >= 0)
-			m->num_workers = (unsigned int)n;
-		return;
-	}
-	if (tok_is(v, 0, "worker")) {
-		idx = tok_num(v, 1);
-		if (idx < 0 || idx >= AWORKER_CFG_VIEW_MAX_WORKERS)
+	if (tok_is(v, 0, "cs7-instance")) {
+		long x = tok_num(v, 1);
+		if (x < 0 || x >= AWORKER_CFG_VIEW_MAX_CS7)
 			return;	/* the parser refuses it */
-		if (tok_is(v, 2, "config-file") && tok(v, 3)) {
-			m->decl[idx].file = true;
-			m->decl[idx].file_lineno = lineno;
-		} else if (tok_is(v, 2, "cs7-instance")) {
-			long x = tok_num(v, 3);
-			if (x < 0 || x >= AWORKER_CFG_VIEW_MAX_CS7)
-				return;	/* the parser refuses it */
-			m->decl[idx].inl = true;
-			m->decl[idx].inl_lineno = lineno;
-			m->decl[idx].cs7_id = (uint32_t)x;
-		}
-		return;
-	}
-	if (tok_is(v, 0, "no") && tok_is(v, 1, "worker")) {
-		idx = tok_num(v, 2);
-		if (idx < 0 || idx >= AWORKER_CFG_VIEW_MAX_WORKERS)
-			return;
-		if (tok_is(v, 3, "config-file"))
-			m->decl[idx].file = false;
-		else if (tok_is(v, 3, "cs7-instance"))
-			m->decl[idx].inl = false;
+		m->has_own_cs7 = true;
+		m->own_cs7 = (uint32_t)x;
+		m->own_cs7_lineno = lineno;
+	} else if (tok_is(v, 0, "no") && tok_is(v, 1, "cs7-instance")) {
+		m->has_own_cs7 = false;
 	}
 }
 
@@ -294,10 +270,10 @@ static struct aworker_cfg_model *model_build_fp(void *ctx, const char *file, FIL
 					else if (!c->dup_lineno)
 						c->dup_lineno = m->num_lines;
 				}
-			} else if (tok_is(v, 0, "a-worker-pool")) {
-				sec = AWORKER_CFG_SEC_POOL;
-				if (!m->pool_lineno)
-					m->pool_lineno = m->num_lines;
+			} else if (tok_is(v, 0, "a-worker")) {
+				sec = AWORKER_CFG_SEC_AWORKER;
+				if (!m->aworker_lineno)
+					m->aworker_lineno = m->num_lines;
 			} else if (tok_is(v, 0, "log")) {
 				sec = AWORKER_CFG_SEC_LOG;
 			} else {
@@ -314,8 +290,8 @@ static struct aworker_cfg_model *model_build_fp(void *ctx, const char *file, FIL
 					if (cs7_id >= 0)
 						note_transport(&m->cs7[cs7_id], kw, m->num_lines, proto);
 				}
-			} else if (sec == AWORKER_CFG_SEC_POOL) {
-				note_pool_cmd(m, v, m->num_lines);
+			} else if (sec == AWORKER_CFG_SEC_AWORKER) {
+				note_aworker_cmd(m, v, m->num_lines);
 			}
 		}
 		l->sec = sec;
@@ -489,26 +465,10 @@ out_close:
 	return rc;
 }
 
-bool aworker_cfg_model_is_inline(const struct aworker_cfg_model *m)
+/* Whether a line belongs to the worker's cs7 instance. */
+static bool line_owned(const struct aworker_cfg_model *m, const struct aworker_cfg_line *l)
 {
-	unsigned int i;
-
-	for (i = 0; i < m->num_workers && i < AWORKER_CFG_VIEW_MAX_WORKERS; i++) {
-		if (m->decl[i].inl)
-			return true;
-	}
-	return false;
-}
-
-int aworker_cfg_model_owner(const struct aworker_cfg_model *m, uint32_t cs7_id)
-{
-	unsigned int i;
-
-	for (i = 0; i < m->num_workers && i < AWORKER_CFG_VIEW_MAX_WORKERS; i++) {
-		if (m->decl[i].inl && m->decl[i].cs7_id == cs7_id)
-			return (int)i;
-	}
-	return -1;
+	return m->has_own_cs7 && l->sec == AWORKER_CFG_SEC_CS7 && l->cs7_id == (int)m->own_cs7;
 }
 
 static void problem(struct aworker_cfg_problem *out, unsigned int max, unsigned int *n, unsigned int lineno,
@@ -527,152 +487,80 @@ static void problem(struct aworker_cfg_problem *out, unsigned int max, unsigned 
 	(*n)++;
 }
 
-unsigned int aworker_cfg_model_check(const struct aworker_cfg_model *m, bool supervisor_mode,
-				     struct aworker_cfg_problem *out, unsigned int max)
+unsigned int aworker_cfg_model_check(const struct aworker_cfg_model *m, struct aworker_cfg_problem *out, unsigned int max)
 {
-	unsigned int n = 0, i, j, nw = OSMO_MIN(m->num_workers, AWORKER_CFG_VIEW_MAX_WORKERS);
-	int first_inline = -1, first_file = -1;
+	const struct aworker_cfg_cs7 *c;
+	unsigned int n = 0, i;
 
-	/* One configuration form per worker; one form per pool (D-S1). */
-	for (i = 0; i < nw; i++) {
-		const struct aworker_cfg_decl *d = &m->decl[i];
-		if (d->file && d->inl) {
-			problem(out, max, &n, OSMO_MAX(d->file_lineno, d->inl_lineno),
-				"worker %u is configured twice: 'worker %u config-file' (line %u) and 'worker %u"
-				" cs7-instance' (line %u); a worker uses exactly one form", i, i, d->file_lineno, i,
-				d->inl_lineno);
-			continue;
-		}
-		if (d->inl && first_inline < 0)
-			first_inline = i;
-		if (d->file && first_file < 0)
-			first_file = i;
-	}
-	if (supervisor_mode) {
-		for (i = 0; i < nw; i++) {
-			if (m->decl[i].file && !m->decl[i].inl)
-				problem(out, max, &n, m->decl[i].file_lineno,
-					"worker %u uses 'config-file', but the Supervisor accepts only the inline form"
-					" 'worker %u cs7-instance <N>' with the cs7 instance in this file", i, i);
-		}
-	}
-	if (first_inline < 0)
-		return n;	/* no inline form: the file is parsed as a whole, as before */
-	if (first_file >= 0)
-		problem(out, max, &n, OSMO_MAX(m->decl[first_file].file_lineno, m->decl[first_inline].inl_lineno),
-			"worker %d uses 'config-file' (line %u) and worker %d uses 'cs7-instance' (line %u); all"
-			" workers of a pool use the same form", first_file, m->decl[first_file].file_lineno,
-			first_inline, m->decl[first_inline].inl_lineno);
+	if (!m->has_own_cs7)
+		return 0;	/* no A-worker: the file is parsed as a whole */
 
-	/* Every worker-owned instance: exactly one section, with a transport of a single protocol. */
-	for (i = 0; i < nw; i++) {
-		const struct aworker_cfg_decl *d = &m->decl[i];
-		const struct aworker_cfg_cs7 *c;
-
-		if (!d->inl || (d->file && d->inl))
-			continue;
-		for (j = 0; j < i; j++) {
-			if (m->decl[j].inl && !m->decl[j].file && m->decl[j].cs7_id == d->cs7_id)
-				break;
-		}
-		if (j < i) {
-			problem(out, max, &n, d->inl_lineno,
-				"cs7 instance %u is assigned to worker %u (line %u) and to worker %u; each cs7 instance"
-				" belongs to exactly one worker", d->cs7_id, j, m->decl[j].inl_lineno, i);
-			continue;
-		}
-		c = &m->cs7[d->cs7_id];
-		if (!c->num_sections) {
-			problem(out, max, &n, d->inl_lineno,
-				"worker %u owns cs7 instance %u, but this file has no 'cs7 instance %u' section", i,
-				d->cs7_id, d->cs7_id);
-			continue;
-		}
-		if (c->num_sections > 1)
-			problem(out, max, &n, c->dup_lineno,
-				"'cs7 instance %u' owned by worker %u appears more than once (first at line %u); a"
-				" worker-owned instance is configured in one section", d->cs7_id, i, c->lineno);
-		if (!c->num_transport)
-			problem(out, max, &n, c->lineno,
-				"'cs7 instance %u' is owned by worker %u but has no asp, as or listen node: the worker"
-				" would own nothing", d->cs7_id, i);
-		else if (c->proto_conflict)
-			problem(out, max, &n, c->transport_lineno,
-				"'cs7 instance %u' (owned by worker %u) names more than one ASP protocol", d->cs7_id, i);
-	}
+	c = &m->cs7[m->own_cs7];
+	if (!c->num_sections)
+		problem(out, max, &n, m->own_cs7_lineno, "the A-worker owns cs7 instance %u, but this file has no 'cs7 instance"
+			" %u' section", m->own_cs7, m->own_cs7);
+	else if (c->num_sections > 1)
+		problem(out, max, &n, c->dup_lineno, "'cs7 instance %u' owned by the A-worker appears more than once (first at"
+			" line %u); it is configured in one section", m->own_cs7, c->lineno);
+	if (c->num_sections && !c->num_transport)
+		problem(out, max, &n, c->lineno, "'cs7 instance %u' is owned by the A-worker but has no asp, as or listen node:"
+			" the worker would own nothing", m->own_cs7);
+	else if (c->proto_conflict)
+		problem(out, max, &n, c->transport_lineno, "'cs7 instance %u' (owned by the A-worker) names more than one ASP"
+			" protocol", m->own_cs7);
 
 	for (i = 0; i < m->num_lines; i++) {
 		const struct aworker_cfg_line *l = &m->line[i];
-		bool owned = l->sec == AWORKER_CFG_SEC_CS7 && l->cs7_id >= 0
-			     && aworker_cfg_model_owner(m, l->cs7_id) >= 0;
-		bool relevant = owned || l->sec == AWORKER_CFG_SEC_POOL;
+		bool owned = line_owned(m, l);
+		const char *where = owned ? "the A-worker's cs7 instance" : l->sec == AWORKER_CFG_SEC_AWORKER ? "'a-worker'"
+				    : NULL;
 
 		if (l->bad_indent) {
 			problem(out, max, &n, i + 1, "inconsistent indentation: leading whitespace must match the"
 				" lines around it and reflect the node levels (the VTY parser refuses this line)");
 			continue;
 		}
-		if (relevant && l->overlong)
-			problem(out, max, &n, i + 1, "line longer than %u characters inside %s", VTY_BUFSIZ - 2,
-				owned ? "a worker-owned cs7 instance" : "'a-worker-pool'");
-		if (relevant && l->command && l->depth > 0 && l->exit_end)
+		if (where && l->overlong)
+			problem(out, max, &n, i + 1, "line longer than %u characters inside %s", VTY_BUFSIZ - 2, where);
+		if (where && l->command && l->depth > 0 && l->exit_end)
 			problem(out, max, &n, i + 1, "'exit' / 'end' inside %s: the node structure of this section"
-				" must follow from the indentation alone", owned ? "a worker-owned cs7 instance"
-										 : "'a-worker-pool'");
-		if (l->transport_head && l->sec == AWORKER_CFG_SEC_CS7 && !owned) {
-			if (l->cs7_id >= 0)
-				problem(out, max, &n, i + 1,
-					"asp, as and listen are only allowed in a cs7 instance owned by a worker, and"
-					" no worker owns cs7 instance %d ('worker <N> cs7-instance %d'); with the inline"
-					" form the BSC never runs a SIGTRAN transport itself", l->cs7_id, l->cs7_id);
-			else
-				problem(out, max, &n, i + 1,
-					"asp, as and listen are only allowed in a cs7 instance owned by a worker, and"
-					" this cs7 instance is not a valid instance number; with the inline form the BSC"
-					" never runs a SIGTRAN transport itself");
-		}
+				" must follow from the indentation alone", where);
+		if (l->transport_head && !owned)
+			problem(out, max, &n, i + 1, "asp, as and listen are only allowed in cs7 instance %u, the A-worker's"
+				" ('cs7-instance' in 'a-worker'); the BSC never runs a SIGTRAN transport itself", m->own_cs7);
 	}
 	return n;
 }
 
 static bool keep_line(const struct aworker_cfg_model *m, const struct aworker_cfg_line *l,
-		      enum aworker_cfg_view_role role, int own_cs7)
+		      enum aworker_cfg_view_role role)
 {
 	switch (role) {
 	case AWORKER_CFG_VIEW_BSC:
-		/* Everything but the transport subtrees of the worker-owned instances. */
-		return !(l->transport && l->sec == AWORKER_CFG_SEC_CS7 && l->cs7_id >= 0
-			 && aworker_cfg_model_owner(m, l->cs7_id) >= 0);
+		/* Everything but the transport subtrees of the worker's instance. */
+		return !(l->transport && line_owned(m, l));
 	case AWORKER_CFG_VIEW_SUPERVISOR:
-		return l->sec == AWORKER_CFG_SEC_LOG || l->sec == AWORKER_CFG_SEC_POOL;
+		return l->sec == AWORKER_CFG_SEC_LOG || l->sec == AWORKER_CFG_SEC_AWORKER;
 	case AWORKER_CFG_VIEW_WORKER:
 		/* D-2: never a file target (see aworker_cfg_view.h). */
 		if (l->log_file)
 			return false;
-		return l->sec == AWORKER_CFG_SEC_LOG || l->no_log || l->sec == AWORKER_CFG_SEC_POOL
-		       || (l->sec == AWORKER_CFG_SEC_CS7 && l->cs7_id >= 0 && l->cs7_id == own_cs7);
+		return l->sec == AWORKER_CFG_SEC_LOG || l->no_log || l->sec == AWORKER_CFG_SEC_AWORKER || line_owned(m, l);
 	}
 	return false;
 }
 
-char *aworker_cfg_model_view(void *ctx, const struct aworker_cfg_model *m, enum aworker_cfg_view_role role,
-			     unsigned int worker_idx, size_t *len)
+char *aworker_cfg_model_view(void *ctx, const struct aworker_cfg_model *m, enum aworker_cfg_view_role role, size_t *len)
 {
-	int own_cs7 = -1;
 	char *s;
 	unsigned int i;
 
-	if (role == AWORKER_CFG_VIEW_WORKER) {
-		if (worker_idx >= AWORKER_CFG_VIEW_MAX_WORKERS || !m->decl[worker_idx].inl)
-			return NULL;
-		own_cs7 = (int)m->decl[worker_idx].cs7_id;
-	}
 	s = talloc_strdup(ctx, "");
 	OSMO_ASSERT(s);
 	for (i = 0; i < m->num_lines; i++) {
 		const struct aworker_cfg_line *l = &m->line[i];
 		/* A removed line becomes an empty line, so that the view keeps the file's line numbers. */
-		s = talloc_strdup_append_buffer(s, keep_line(m, l, role, own_cs7) ? l->text : "\n");
+		s = talloc_strdup_append_buffer(s, keep_line(m, l, role) ? l->text : "\n");
 		OSMO_ASSERT(s);
 	}
 	/* D-2, defence in depth: whatever the model says, a worker view with a 'log file' command is not handed out. */
@@ -697,11 +585,10 @@ static vector line_tokens(const char *text)
 	return v;
 }
 
-unsigned int aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-					   struct aworker_cfg_problem *out, unsigned int max)
+unsigned int aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
+					   unsigned int max)
 {
 	struct aworker_cfg_model *m;
-	const struct aworker_cfg_decl *d = NULL;
 	unsigned int n = 0, i, lf;
 	int own = -1;
 
@@ -721,40 +608,24 @@ unsigned int aworker_cfg_check_worker_view(const char *text, size_t len, unsigne
 		return n;
 	}
 
-	/* This worker's declaration: present, inline, and only inline. */
-	if (!m->pool_lineno) {
-		problem(out, max, &n, 0, "the worker view has no 'a-worker-pool' section, so it does not declare"
-			" worker %u", worker_idx);
-	} else if (worker_idx >= AWORKER_CFG_VIEW_MAX_WORKERS || worker_idx >= m->num_workers) {
-		problem(out, max, &n, m->pool_lineno, "the 'a-worker-pool' section does not declare worker %u"
-			" ('workers %u')", worker_idx, m->num_workers);
-	} else {
-		d = &m->decl[worker_idx];
-		if (!d->inl)
-			problem(out, max, &n, d->file ? d->file_lineno : m->pool_lineno,
-				"worker %u is not declared with the inline form 'worker %u cs7-instance <X>'%s", worker_idx,
-				worker_idx, d->file ? "; it is declared with 'config-file'" : "");
-		else if (d->file)
-			problem(out, max, &n, OSMO_MAX(d->file_lineno, d->inl_lineno),
-				"worker %u is declared twice: 'worker %u config-file' (line %u) and 'worker %u"
-				" cs7-instance' (line %u)", worker_idx, worker_idx, d->file_lineno, worker_idx,
-				d->inl_lineno);
-		else
-			own = (int)d->cs7_id;
-	}
+	/* The worker's declaration. */
+	if (m->has_own_cs7)
+		own = (int)m->own_cs7;
+	else
+		problem(out, max, &n, m->aworker_lineno, "the worker view has no 'a-worker' section with a 'cs7-instance'");
 
 	/* Its cs7 instance: exactly one section, with a transport. */
 	if (own >= 0) {
 		const struct aworker_cfg_cs7 *c = &m->cs7[own];
 		if (!c->num_sections)
-			problem(out, max, &n, d->inl_lineno, "worker %u owns cs7 instance %d, but the worker view has no"
-				" 'cs7 instance %d' section", worker_idx, own, own);
+			problem(out, max, &n, m->own_cs7_lineno, "the worker owns cs7 instance %d, but the worker view has no"
+				" 'cs7 instance %d' section", own, own);
 		else if (c->num_sections > 1)
 			problem(out, max, &n, c->dup_lineno, "'cs7 instance %d' appears more than once in the worker"
 				" view (first at line %u)", own, c->lineno);
 		if (c->num_sections && !c->num_transport)
-			problem(out, max, &n, c->lineno, "'cs7 instance %d' has no asp, as or listen node: worker %u"
-				" would own nothing", own, worker_idx);
+			problem(out, max, &n, c->lineno, "'cs7 instance %d' has no asp, as or listen node: the"
+				" worker would own nothing", own);
 	}
 
 	/* Line by line. */
@@ -779,21 +650,14 @@ unsigned int aworker_cfg_check_worker_view(const char *text, size_t len, unsigne
 		v = line_tokens(l->text);
 		if (l->depth == 0) {
 			if (l->sec == AWORKER_CFG_SEC_CS7 && (l->cs7_id < 0 || l->cs7_id != own)) {
-				char owns[48];
-				if (own >= 0)
-					snprintf(owns, sizeof(owns), "it owns only cs7 instance %d", own);
-				else
-					snprintf(owns, sizeof(owns), "it owns none here");
 				if (l->cs7_id < 0)
-					problem(out, max, &n, i + 1, "a cs7 instance that is not a valid instance number"
-						" (worker %u: %s)", worker_idx, owns);
+					problem(out, max, &n, i + 1, "a cs7 instance that is not a valid instance number");
 				else
-					problem(out, max, &n, i + 1, "cs7 instance %d is not worker %u's (%s)", l->cs7_id,
-						worker_idx, owns);
+					problem(out, max, &n, i + 1, "cs7 instance %d is not the worker's", l->cs7_id);
 			} else if (l->sec != AWORKER_CFG_SEC_CS7 && l->sec != AWORKER_CFG_SEC_LOG
-				   && l->sec != AWORKER_CFG_SEC_POOL && !l->no_log) {
+				   && l->sec != AWORKER_CFG_SEC_AWORKER && !l->no_log) {
 				problem(out, max, &n, i + 1, "'%s' is not part of a worker view (only 'log' targets,"
-					" 'no log', 'a-worker-pool' and the worker's own cs7 instance are)",
+					" 'no log', 'a-worker' and the worker's own cs7 instance are)",
 					tok(v, 0) ? tok(v, 0) : "");
 			}
 		} else if (tok_is(v, 0, "log") || (tok_is(v, 0, "no") && tok_is(v, 1, "log"))) {

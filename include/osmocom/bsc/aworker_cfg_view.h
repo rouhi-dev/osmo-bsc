@@ -1,4 +1,4 @@
-/* A-worker pool: process-specific views of osmo-bsc.cfg (inline worker configuration) */
+/* A-worker: process-specific views of osmo-bsc.cfg */
 /*
  * SPDX-License-Identifier: AGPL-3.0+
  *
@@ -20,15 +20,15 @@
 /* VIEWS
  * =====
  *
- * With the inline form ('worker <N> cs7-instance <X>' in 'a-worker-pool'), osmo-bsc.cfg holds the worker-owned cs7
- * instances complete with their asp / as / listen nodes. No process may parse all of it: parsing an asp, as or listen
- * node creates the ASP and opens its transport at once (see aworker_cfg_scan.h), so each process parses a view:
+ * osmo-bsc.cfg holds the worker's cs7 instance ('cs7-instance <X>' in 'a-worker') complete with its asp / as / listen
+ * nodes. No process may parse all of it: parsing an asp, as or listen node creates the ASP and opens its transport at once
+ * (ss7_vty_node_asp_go_parent() and '[no] shutdown' call osmo_ss7_asp_restart(); libosmo-sigtran cannot suppress it), so
+ * each process parses a view:
  *
- *  - BSC: the whole file, except the asp / as / listen subtrees (and their 'no' forms) of the worker-owned cs7
- *    instances;
- *  - Supervisor: the 'log' sections and the 'a-worker-pool' section;
- *  - worker N: the 'log' sections except 'log file' targets, the top-level 'no log <target>' commands except 'no log
- *    file', the 'a-worker-pool' section and the 'cs7 instance' section it owns.
+ *  - BSC: the whole file, except the asp / as / listen subtrees (and their 'no' forms) of the worker's cs7 instance;
+ *  - Supervisor: the 'log' sections and the 'a-worker' section;
+ *  - worker: the 'log' sections except 'log file' targets, the top-level 'no log <target>' commands except 'no log
+ *    file', the 'a-worker' section and the worker's 'cs7 instance' section.
  *
  * Worker logging (decision D-2): a worker never writes the BSC's log files. A 'log file FILENAME' command and every
  * line indented below it (the settings of that one target: 'logging level ...', filters, 'logging print ...',
@@ -47,16 +47,12 @@
  * proper prefix of, or an extension of another, or the file is invalid). Commands are matched by exact keywords, as
  * the parser does for files (cmd_execute_command_strict() with EXACT_MATCH). A line indented deeper than the line
  * before is taken as a child of that line: the parser accepts deeper indentation only after a command that entered a
- * node, so in every file the parser accepts, this is exactly the node structure.
- *
- * The rules for the inline form (aworker_cfg_model_check()) are those of docs/aworker/PHASE2_SUPERVISOR.md §4.2 and
- * §4.5 (decision D-S1). */
+ * node, so in every file the parser accepts, this is exactly the node structure. */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define AWORKER_CFG_VIEW_MAX_WORKERS	16
 #define AWORKER_CFG_VIEW_MAX_CS7	16
 
 enum aworker_cfg_view_role {
@@ -70,7 +66,7 @@ enum aworker_cfg_section {
 	AWORKER_CFG_SEC_NONE,		/*!< before the first command */
 	AWORKER_CFG_SEC_OTHER,		/*!< any other top-level node (network, msc, line vty, ...) */
 	AWORKER_CFG_SEC_LOG,		/*!< 'log ...' */
-	AWORKER_CFG_SEC_POOL,		/*!< 'a-worker-pool' */
+	AWORKER_CFG_SEC_AWORKER,	/*!< 'a-worker' */
 	AWORKER_CFG_SEC_CS7,		/*!< 'cs7 instance <N>' */
 };
 
@@ -94,15 +90,6 @@ struct aworker_cfg_line {
 					 *   first, so it is left out. */
 };
 
-/*! A worker's declaration in 'a-worker-pool'. */
-struct aworker_cfg_decl {
-	bool file;			/*!< 'worker N config-file FILE' */
-	unsigned int file_lineno;
-	bool inl;			/*!< 'worker N cs7-instance X' */
-	unsigned int inl_lineno;
-	uint32_t cs7_id;
-};
-
 /*! A 'cs7 instance <N>' section of the file. */
 struct aworker_cfg_cs7 {
 	unsigned int num_sections;	/*!< how often 'cs7 instance N' appears */
@@ -120,9 +107,10 @@ struct aworker_cfg_model {
 	const char *file;
 	unsigned int num_lines;
 	struct aworker_cfg_line *line;	/*!< line[0] is line 1 of the file */
-	unsigned int num_workers;	/*!< 'workers N' of the 'a-worker-pool' section (the last one), 0 if none */
-	unsigned int pool_lineno;	/*!< line of the 'a-worker-pool' command, 0 if none */
-	struct aworker_cfg_decl decl[AWORKER_CFG_VIEW_MAX_WORKERS];
+	unsigned int aworker_lineno;	/*!< line of the 'a-worker' command, 0 if none */
+	bool has_own_cs7;		/*!< 'cs7-instance X' in it: an A-worker is configured ... */
+	uint32_t own_cs7;		/*!< ... and owns this one */
+	unsigned int own_cs7_lineno;
 	struct aworker_cfg_cs7 cs7[AWORKER_CFG_VIEW_MAX_CS7];
 };
 
@@ -142,8 +130,8 @@ int aworker_cfg_model_build_buf(void *ctx, const char *name, const char *buf, si
 /* READING THE SOURCE CONFIGURATION ONCE
  * ====================================
  *
- * With an A-worker pool, osmo-bsc.cfg is opened and read exactly once. The model, the BSC's parse and (S2-2) every
- * worker snapshot are made from that one buffer, so they cannot disagree because the file changed between two reads.
+ * With an A-worker, each process opens and reads osmo-bsc.cfg exactly once. The model, the views and the worker's snapshot
+ * are made from that one buffer, so they cannot disagree because the file changed between two reads.
  *
  * A change WHILE the file is read is detected on a best-effort basis, not prevented: no user-space method gives an
  * atomic snapshot of a file that another process writes in place without cooperating (locking). The read is refused
@@ -157,20 +145,18 @@ int aworker_cfg_model_build_buf(void *ctx, const char *name, const char *buf, si
  * worker view it makes with this and returns NULL rather than such a view. */
 unsigned int aworker_cfg_view_log_file_line(const char *text, size_t len);
 
-/* WORKER-VIEW CHECK (D-13)
- * ========================
+/* WORKER-VIEW CHECK
+ * =================
  *
  * A worker in snapshot mode does not take its view on trust: before anything of it is parsed (parsing an asp, as or
  * listen node starts that transport at once), the text is checked with aworker_cfg_check_worker_view(), from a model
  * of its own built with the parser's rules (aworker_cfg_model_build_buf()), independent of the view builder:
  *
  *  - size: not empty, at most AWORKER_CFG_SNAPSHOT_MAX octets (D-5);
- *  - the 'a-worker-pool' section declares this worker with the inline form 'worker <N> cs7-instance <X>', and only
- *    with it;
+ *  - the 'a-worker' section has 'cs7-instance <X>';
  *  - exactly one 'cs7 instance <X>' section, with at least one asp, as or listen node;
- *  - no other cs7 instance (another worker's, or an invalid number), and no other section than those a worker view
- *    is made of: 'log <target>' sections, top-level 'no log <target>' commands, 'a-worker-pool' and its own cs7
- *    instance (see VIEWS above);
+ *  - no other cs7 instance, and no other section than those a worker view is made of: 'log <target>' sections,
+ *    top-level 'no log <target>' commands, 'a-worker' and its own cs7 instance (see VIEWS above);
  *  - no 'log file' / 'no log file' at any depth (D-2); 'log' / 'no log' only at the top level; 'logging ...' only
  *    inside a 'log <target>' section;
  *  - no line the parser would refuse for its indentation, no line longer than the parser reads at once, and no
@@ -181,10 +167,10 @@ unsigned int aworker_cfg_view_log_file_line(const char *text, size_t len);
 /*! Largest worker view (snapshot) accepted (D-5): exactly this many octets are accepted, one more is refused. */
 #define AWORKER_CFG_SNAPSHOT_MAX	(1024u * 1024)
 
-/*! Check \a len octets of \a text as the view of worker \a worker_idx (D-13, see above), before it is parsed.
+/*! Check \a len octets of \a text as the worker's view (see above), before it is parsed.
  * \returns the number of problems found (0: the view may be parsed); at most \a max of them are written to \a out. */
-unsigned int aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-					   struct aworker_cfg_problem *out, unsigned int max);
+unsigned int aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
+					   unsigned int max);
 
 /*! Largest source configuration accepted (U-2). Each worker snapshot has its own, smaller limit. */
 #define AWORKER_CFG_SOURCE_MAX	(16u * 1024 * 1024)
@@ -209,21 +195,11 @@ enum aworker_cfg_read_stable_stage {
 void aworker_cfg_read_stable_set_test_hook(void (*hook)(enum aworker_cfg_read_stable_stage stage, const char *path,
 							char *buf, size_t len));
 
-/*! Whether the pool is configured (workers > 0) and uses the inline form ('worker N cs7-instance X' for a worker
- * below 'workers'). Only then are views used; otherwise the file is parsed as a whole, as before. */
-bool aworker_cfg_model_is_inline(const struct aworker_cfg_model *m);
-
-/*! The worker that owns cs7 instance \a cs7_id through the inline form, or -1. */
-int aworker_cfg_model_owner(const struct aworker_cfg_model *m, uint32_t cs7_id);
-
-/*! Check the rules of the inline form and decision D-S1. \a supervisor_mode: the pool is run by the Supervisor,
- * which accepts the inline form only. Fills up to \a max problems into \a out.
+/*! Check that the worker's cs7 instance is configured in exactly one section, with an asp, as or listen of one protocol, and
+ * that no other cs7 instance has one. Fills up to \a max problems into \a out.
  * \returns the number of problems found (which may exceed max); 0 if the configuration is consistent. */
-unsigned int aworker_cfg_model_check(const struct aworker_cfg_model *m, bool supervisor_mode,
-				     struct aworker_cfg_problem *out, unsigned int max);
+unsigned int aworker_cfg_model_check(const struct aworker_cfg_model *m, struct aworker_cfg_problem *out, unsigned int max);
 
-/*! The view of \a role (worker_idx for AWORKER_CFG_VIEW_WORKER), as a NUL-terminated talloc string under \a ctx;
- * *len is set to its length. It has exactly as many lines as the file. NULL if the worker has no inline
- * declaration. */
-char *aworker_cfg_model_view(void *ctx, const struct aworker_cfg_model *m, enum aworker_cfg_view_role role,
-			     unsigned int worker_idx, size_t *len);
+/*! The view of \a role, as a NUL-terminated talloc string under \a ctx; *len is set to its length. It has exactly as many
+ * lines as the file. */
+char *aworker_cfg_model_view(void *ctx, const struct aworker_cfg_model *m, enum aworker_cfg_view_role role, size_t *len);

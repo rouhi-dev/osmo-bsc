@@ -1,46 +1,32 @@
-C: the Supervisor's configuration (aworker_pool_supervisor_read_config())
-  inline pool of two workers, with BSC-only sections:
-    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
-  (only the log targets and 'a-worker-pool' are parsed: no cs7 instance in the Supervisor; its 'log file' target exists)
-  file form ('worker N config-file FILE'):
-    result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target no
-    says: the Supervisor accepts only the inline form
-  both forms in one pool:
-    result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target no
-    says: all workers of a pool use the same form
-  no 'a-worker-pool' section:
-    result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target no
-    says: it configures no A-worker pool
-  'workers 0':
-    result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target no
-    says: it configures no A-worker pool
-  'workers 2' with only worker 0 declared:
-    result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target no
-    says: worker 1 has no 'worker 1 cs7-instance <N>'
-  'on-worker-failure shutdown' (D-S8):
-    result -EINVAL; supervisor mode no; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
-    says: 'on-worker-failure shutdown' is not allowed for the Supervisor (D-S8)
-  'on-worker-failure restart':
-    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
+C: the Supervisor's configuration (aworker_cfg_read_supervisor())
+  an A-worker, with BSC-only sections:
+    result 0; A-worker of cs7 instance 0; restart-delay 3; cs7 instances in this process 0; log file target yes
+  (only the log targets and 'a-worker' are parsed: no cs7 instance in the Supervisor; its 'log file' target exists)
+  no 'a-worker' section:
+    result -EINVAL; A-worker none; restart-delay 5; cs7 instances in this process 0; log file target no
+    says: it configures no A-worker
+  without 'cs7-instance':
+    result -EINVAL; A-worker none; restart-delay 5; cs7 instances in this process 0; log file target no
+    says: it configures no A-worker
+  without 'supervisor-socket':
+    result -EINVAL; A-worker of cs7 instance 0; restart-delay 3; cs7 instances in this process 0; log file target yes
+    says: needs 'supervisor-socket PATH'
+  a 'supervisor-socket' that is not an absolute path:
+    result -EINVAL; A-worker of cs7 instance 0; restart-delay 5; cs7 instances in this process 0; log file target yes
+    says: cannot be parsed
+  the section of an A-worker pool:
+    result -EINVAL; A-worker none; restart-delay 5; cs7 instances in this process 0; log file target no
+    says: it configures no A-worker
   no such file:
-    result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target no
+    result -EINVAL; A-worker none; restart-delay 5; cs7 instances in this process 0; log file target no
     says: cannot read it: No such file or directory
-  an asp in a cs7 instance no worker owns:
-    result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target no
-    says: cs7 instance 5
-  an invalid 'a-worker-pool' command:
-    result -EINVAL; supervisor mode no; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 5; cs7 instances in this process 0; log file target yes
+  an asp in another cs7 instance:
+    result -EINVAL; A-worker none; restart-delay 5; cs7 instances in this process 0; log file target no
+    says: only allowed in cs7 instance 0
+  an invalid 'a-worker' command:
+    result -EINVAL; A-worker of cs7 instance 0; restart-delay 5; cs7 instances in this process 0; log file target yes
     says: cannot be parsed
   an invalid command in a log target:
-    result -EINVAL; supervisor mode no; workers 0; restart-delay 5; cs7 instances in this process 0; log file target yes
+    result -EINVAL; A-worker none; restart-delay 5; cs7 instances in this process 0; log file target yes
     says: cannot be parsed
-  supervisor-socket without detach-release-timeout-ms (the default applies):
-    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
-  supervisor-socket with detach-release-timeout-ms:
-    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
-  mode supervisor:
-    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
-  mode legacy: accepted, with a note that osmo-bsc would run its own workers:
-    result 0; supervisor mode yes; workers 2 (0->cs7 0, 1->cs7 1); restart-delay 3; cs7 instances in this process 0; log file target yes
-    says: does not say 'mode supervisor'
 PASSED

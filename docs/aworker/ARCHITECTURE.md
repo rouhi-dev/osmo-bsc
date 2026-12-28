@@ -1,7 +1,7 @@
 # A-worker (single): architecture
 
 One supervised process runs the SIGTRAN stack of the A interface. There is no pool: no worker list, no index, no
-selection between workers. The variant with several workers is maintained on the branch `a-worker-pool`; both share the
+selection between workers. The variant with several workers is maintained on the branch `a-worker-pool-1.14`; both share the
 IPC protocol and the worker role (last section).
 
 ## Processes and links
@@ -39,7 +39,7 @@ worker's incarnation and the session. A record that does not fit closes the link
 | `aworker_client.c` | osmo-bsc's end: session, data link, reconnecting |
 | `aworker_users.c` (osmo-bsc) | SCCP users of osmo-bsc over the data link |
 | `aworker_cfg.c`, `aworker_cfg_view.c`, `aworker_canon.c`, `aworker_vty.c` | configuration: reading, each process' view, comparison, VTY |
-| `aworker_ipc.c`, `aworker_ipc_link.c`, `aworker_snapshot.c`, `aworker_log.c` | shared with `a-worker-pool` |
+| `aworker_ipc.c`, `aworker_ipc_link.c`, `aworker_snapshot.c`, `aworker_log.c` | shared with `a-worker-pool-1.14` |
 
 ## Life cycle of the worker
 
@@ -73,8 +73,8 @@ unbinds the users. SS7 and SCTP are not touched. Only then is another BSC admitt
   `worker_lost`.
 * Messages sent through a link are consumed, also on error.
 
-## Shared with `a-worker-pool`
+## Shared with `a-worker-pool-1.14`
 
 Identical files: `aworker_ipc.[ch]`, `aworker_ipc_link.[ch]`, `aworker_snapshot.[ch]`, and the
 tests `aworker_ipc`, `aworker_snapshot` and `aworker_logfile`. The wire protocol keeps its worker index; here it is always 0. A fix in these files belongs on both
-branches (`git diff a-worker-pool a-worker-single -- <file>` must stay empty).
+branches (`git diff a-worker-pool-1.14 a-worker-single-1.14 -- <file>` must stay empty).

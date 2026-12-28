@@ -1,0 +1,23 @@
+# The A-worker Supervisor. osmo-bsc.service needs no change: osmo-bsc waits for the Supervisor and attaches again after
+# a restart. Both services must use the same user and the same configuration file.
+[Unit]
+Description=Osmocom BSC A-worker Supervisor (one worker)
+After=network-online.target
+Wants=network-online.target
+Before=osmo-bsc.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=2
+User=osmocom
+Group=osmocom
+# /run/osmocom, the directory of the supervisor-socket: owned by the user above, writable by nobody else
+RuntimeDirectory=osmocom
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/bsc-aworker -c /etc/osmocom/osmo-bsc.cfg -s
+# SIGTERM only to the Supervisor, which stops the worker itself
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

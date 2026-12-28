@@ -699,8 +699,13 @@ static void worker_fail(struct aworker *w, enum aworker_fail_reason reason, cons
 	osmo_strlcpy(w->fail_detail, detail, sizeof(w->fail_detail));
 	w->failed_at = time(NULL);
 	osmo_timer_del(&w->restart_timer);
-	if (g_supervisor)
-		/* No reset command yet: the operator channel comes with sessions (S2-5). */
+	if (g_supervisor && w->pool->cfg.supervisor_socket)
+		LOGPAW(LOGL_ERROR, "aworker %u (pid %ld): FAILED (%s): %s. It is not restarted; %s and the other workers"
+		       " continue. Fix the cause, then '%s --control %s reset-worker %u'.\n", w->idx, (long)w->last_pid,
+		       aworker_fail_reason_name(reason), w->fail_detail, aworker_program_name, aworker_program_name,
+		       w->pool->cfg.supervisor_socket, w->idx);
+	else if (g_supervisor)
+		/* No operator channel without 'supervisor-socket'. */
 		LOGPAW(LOGL_ERROR, "aworker %u (pid %ld): FAILED (%s): %s. It is not restarted; %s and the other workers"
 		       " continue. Fix the cause, then restart %s.\n", w->idx, (long)w->last_pid,
 		       aworker_fail_reason_name(reason), w->fail_detail, aworker_program_name, aworker_program_name);
@@ -1313,6 +1318,8 @@ static void link_rx_cb(struct aworker_ipc_link *link, const struct aworker_ipc_m
 			g_session_hooks->rx_state(w, m);
 			return;
 		}
+		if (w->pool->stopping)
+			return;		/* the sessions are gone already; it still gets to act on GOODBYE */
 		/* fall through */
 	default:
 		/* aworker_ipc_dec() already rejected everything the main process may not receive. */
@@ -1788,6 +1795,13 @@ static struct aworker_pool *pool_alloc(void *ctx, unsigned int num)
 	/* Deep copy: the strings belong to the pool. The VTY replaces or frees the ones in g_cfg whenever it is told
 	 * to, and the running pool -- worker restarts, 'show a-worker-pool' -- must never see that. */
 	pool->cfg = g_cfg;
+	if (g_cfg.supervisor_socket) {
+		pool->cfg.supervisor_socket = talloc_strdup(pool, g_cfg.supervisor_socket);
+		if (!pool->cfg.supervisor_socket) {
+			talloc_free(pool);
+			return NULL;
+		}
+	}
 	for (i = 0; i < AWORKER_POOL_MAX_WORKERS; i++) {
 		pool->cfg.cfg_file[i] = NULL;
 		if (!g_cfg.cfg_file[i])
@@ -2539,6 +2553,13 @@ bool aworker_pool_cs7_info(uint32_t cs7_id, struct aworker_ipc_cs7_entry *out)
 		return false;
 	*out = *e;
 	return true;
+}
+
+bool aworker_pool_cs7_suspect(uint32_t cs7_id)
+{
+	const struct aworker *w = g_pool ? worker_by_cs7(g_pool, cs7_id) : NULL;
+
+	return w && w->suspect;
 }
 
 /***********************************************************************

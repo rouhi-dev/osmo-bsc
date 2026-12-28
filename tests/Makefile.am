@@ -19,6 +19,7 @@ SUBDIRS = \
 	codec_pref \
 	gsm0408 \
 	handover \
+	msc_select \
 	nanobts_omlattr \
 	paging \
 	sccp_backend \

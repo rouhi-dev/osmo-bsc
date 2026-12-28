@@ -84,6 +84,7 @@ struct aworker_wconn {
 	enum wconn_state st;
 	bool disconn_requested;		/* WC_OUT_PEND: N-DISCONNECT.req already given */
 	bool watched;			/* detaching: release requested, waiting for its removal */
+	bool wait_cc;			/* detaching: our CR is not confirmed yet; SCOC releases it when the CC comes */
 	struct timespec rel_at;		/* ... since */
 };
 
@@ -184,10 +185,32 @@ static struct aworker_wconn *wconn_find(struct aworker_wuser *wu, uint32_t conn_
 	return NULL;
 }
 
+static void wconn_del(struct aworker_wconn *c)
+{
+	llist_del(&c->entry);
+	talloc_free(c);
+}
+
+/* Forget the released connections that are gone. SCOC reports the end of a release we requested to nobody (RLC in
+ * DISCONN_PEND, or CREF / a timeout in WAIT_CONN_CONF: no N-DISCONNECT.ind), so nothing else would ever remove them. */
+static void wconns_purge(struct aworker_wuser *wu)
+{
+	struct aworker_wconn *c, *c2;
+
+	llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
+		if ((c->st == WC_RELEASING || c->disconn_requested)
+		    && !osmo_sccp_conn_id_exists(wu->cs7->sccp, c->conn_id))
+			wconn_del(c);
+	}
+}
+
 static struct aworker_wconn *wconn_set(struct aworker_wuser *wu, uint32_t conn_id, enum wconn_state st)
 {
-	struct aworker_wconn *c = wconn_find(wu, conn_id);
+	struct aworker_wconn *c;
 
+	if (st == WC_OUT_PEND || st == WC_IN_PEND)
+		wconns_purge(wu);	/* a new connection: so the list is bounded by the connections that exist */
+	c = wconn_find(wu, conn_id);
 	if (!c) {
 		c = talloc_zero(wu, struct aworker_wconn);
 		if (!c)
@@ -196,13 +219,8 @@ static struct aworker_wconn *wconn_set(struct aworker_wuser *wu, uint32_t conn_i
 		llist_add_tail(&c->entry, &wu->conns);
 	}
 	c->st = st;
+	c->disconn_requested = false;
 	return c;
-}
-
-static void wconn_del(struct aworker_wconn *c)
-{
-	llist_del(&c->entry);
-	talloc_free(c);
 }
 
 /* An executed TX_CONN_REQ / TX_CONN_RESP / TX_DISCONN (the helper returned >= 0). */
@@ -713,6 +731,9 @@ static void send_state(uint32_t session_id, uint8_t state, uint8_t cause, uint16
 	ctrl_send(rec, "STATE");
 }
 
+/* How often a detaching worker looks whether the connections it released are gone. */
+#define DETACH_POLL_US	2000
+
 /* Is the Application Server of this cs7 instance active (can anything be sent at all)? */
 static bool cs7_transport_up(const struct aworker_cs7 *c)
 {
@@ -720,8 +741,9 @@ static bool cs7_transport_up(const struct aworker_cs7 *c)
 	return as && osmo_ss7_as_active(as);
 }
 
-/* The end of the window (SUP 10.1 steps 4 and 5): what is still watched is unconfirmed; unbind every SCCP user
- * (libosmo-sigtran frees what remains, silently); DETACHED, with the report. */
+/* The end of the detach (SUP 10.1 steps 4 and 5; every release confirmed, or the window over): what is
+ * still watched is unconfirmed; unbind every SCCP user (libosmo-sigtran frees what remains, silently); DETACHED, with
+ * the report. */
 static void detach_finish(void)
 {
 	struct aworker_wuser *wu, *wu2;
@@ -762,7 +784,8 @@ static void detach_finish(void)
 	}
 }
 
-/* During the window: a watched connection that is gone was released by the peer (its RLC, or its own RLSD). */
+/* During the window: a watched connection that is gone was released by the peer (its RLC, or its own RLSD). \returns
+ * whether there is still one to wait for. */
 static bool detach_poll(void)
 {
 	struct aworker_wuser *wu;
@@ -771,10 +794,14 @@ static bool detach_poll(void)
 
 	llist_for_each_entry(wu, &g_w.users, entry) {
 		llist_for_each_entry_safe(c, c2, &wu->conns, entry) {
-			if (!c->watched)
+			if (!c->watched && !c->wait_cc)
 				continue;
 			if (osmo_sccp_conn_id_exists(wu->cs7->sccp, c->conn_id)) {
 				any = true;
+				continue;
+			}
+			if (c->wait_cc) {
+				wconn_del(c);	/* counted already (pending_conn_conf) */
 				continue;
 			}
 			g_w.rep.confirmed++;
@@ -788,8 +815,12 @@ static bool detach_poll(void)
 
 static void poll_timer_cb(void *data)
 {
-	if (g_w.detaching && detach_poll())
-		osmo_timer_schedule(&g_w.poll_timer, 0, 2000);
+	if (!g_w.detaching)
+		return;
+	if (detach_poll())
+		osmo_timer_schedule(&g_w.poll_timer, 0, DETACH_POLL_US);
+	else
+		detach_finish();	/* nothing left to wait for: no need to sit out the window */
 }
 
 static void win_timer_cb(void *data)
@@ -801,7 +832,9 @@ static void win_timer_cb(void *data)
 }
 
 /* DETACHING (S2-6, SUP 10.1): stop accepting, request the release of every SCCP connection that still exists, wait
- * for the window, then unbind and report. SS7, ASP/AS and SCTP are never touched. */
+ * until all of them are gone, at most for the window, then unbind and report. SS7, ASP/AS and SCTP are never touched.
+ * Until the unbind the SSN looks available to the MSC (SST answered SSA) and no new BSC is admitted: it is not put off
+ * any longer than there is a release to wait for. */
 static void detach(uint8_t cause)
 {
 	const struct aworker_pool_cfg *cfg = aworker_pool_cfg();
@@ -858,11 +891,14 @@ static void detach(uint8_t cause)
 			case WC_OUT_PEND:
 				/* Our CR is not confirmed yet: SCOC sends no RLSD now (CONN_PEND_OUT -> WAIT_CONN_CONF). */
 				rc = c->disconn_requested ? 0 : osmo_sccp_tx_disconn(wu->scu, c->conn_id, NULL, 0);
-				if (rc < 0)
+				if (rc < 0) {
 					g_w.rep.not_issued++;
-				else
-					g_w.rep.pending_conn_conf++;
-				wconn_del(c);
+					wconn_del(c);
+					continue;
+				}
+				g_w.rep.pending_conn_conf++;
+				/* Kept: should the CC come within the window, SCOC answers it with the RLSD. */
+				c->wait_cc = true;
 				continue;
 			case WC_IN_PEND:
 				/* The peer's CR not answered: refused (CREF). */
@@ -878,9 +914,8 @@ static void detach(uint8_t cause)
 	}
 	LOGAW(LOGL_NOTICE, "detaching from session %u (%s): %u release(s) requested or in progress, window %u ms\n",
 	      g_w.detach_session, aworker_ipc_state_cause_name(cause), watched, g_w.rep.window_ms);
-	if (watched)
-		osmo_timer_schedule(&g_w.poll_timer, 0, 2000);
-	/* Unbind exactly at the window's end (E1), also when everything was confirmed earlier. */
+	/* From the event loop, never from here: this may run within a call-back of the very user to be unbound. */
+	osmo_timer_schedule(&g_w.poll_timer, 0, watched ? DETACH_POLL_US : 0);
 	osmo_timer_schedule(&g_w.win_timer, g_w.rep.window_ms / 1000, (g_w.rep.window_ms % 1000) * 1000);
 }
 

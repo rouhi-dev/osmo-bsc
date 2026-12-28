@@ -387,6 +387,7 @@ static void sup_stop(struct sup *s)
 
 struct cli {
 	struct aworker_ipc_link *link;
+	int sock;			/* its descriptor (owned by the link) */
 	unsigned int ready, closed;
 	struct aworker_ipc_link_close_info ci;
 	bool accepted, rejected, got_close;
@@ -508,6 +509,7 @@ static bool cli_open(struct cli *c, const char *path)
 	fd = sock_connect(path);
 	if (fd < 0)
 		return false;
+	c->sock = fd;
 	OSMO_ASSERT(aworker_ipc_link_alloc(&c->link, ctx, fd, &cfg, &c_ops, c) == 0);
 	return true;
 }
@@ -1051,6 +1053,28 @@ static void x_unresponsive(void)
 	CHECK(wait_status("session: CLOSED", 5000));
 }
 
+/* A BSC that reads nothing for long must not have ECHOs pile up on its connection: they would fill the transmit queue
+ * in the end, and the full queue would close the link -- the session of a BSC that is still there. */
+static void x_unresponsive_queue(void)
+{
+	struct cli c;
+	struct dl d[2];
+	char buf[8192];
+	unsigned int n = 0;
+
+	printf("X7b: ECHOs do not pile up while the BSC does not read\n");
+	CHECK(full_session(&c, d));
+	usleep(4500 * 1000);	/* our event loop stands still: 'session-echo-interval 1' */
+	while (recv(c.sock, buf, sizeof(buf), MSG_DONTWAIT) > 0)
+		n++;
+	printf("  after 4.5 s: %s\n", n == 1 ? "one record waiting" : "SEVERAL RECORDS (or none) WAITING");
+	CHECK(n == 1);
+	CHECK(status_has("session: UNRESPONSIVE"));
+	data_free(d);
+	cli_free(&c);
+	CHECK(wait_status("session: CLOSED", 5000));
+}
+
 static void x_fence(void)
 {
 	char t[AWORKER_IPC_MAX_TEXT + 1];
@@ -1494,6 +1518,7 @@ int main(int argc, char **argv)
 	print_status("STATUS before any session");
 	x_admission(&s);
 	x_unresponsive();
+	x_unresponsive_queue();
 	x_fence();
 	x_worker_loss();
 	x_worker_hung();

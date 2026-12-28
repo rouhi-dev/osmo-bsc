@@ -151,6 +151,12 @@ cat $abs_srcdir/sccp_backend/sccp_backend_test.ok > expout
 AT_CHECK([$abs_top_builddir/tests/sccp_backend/sccp_backend_test], [], [expout], [ignore])
 AT_CLEANUP
 
+AT_SETUP([msc_select])
+AT_KEYWORDS([msc_select])
+cat $abs_srcdir/msc_select/msc_select_test.ok > expout
+AT_CHECK([$abs_top_builddir/tests/msc_select/msc_select_test], [], [expout], [ignore])
+AT_CLEANUP
+
 AT_SETUP([nanobts_omlattr])
 AT_KEYWORDS([nanobts_omlattr])
 cat $abs_srcdir/nanobts_omlattr/nanobts_omlattr_test.ok > expout

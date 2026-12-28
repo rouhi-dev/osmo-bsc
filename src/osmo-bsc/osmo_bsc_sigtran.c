@@ -100,11 +100,15 @@ void osmo_bsc_sigtran_tx_reset_ack(const struct bsc_msc_data *msc)
 				 &msc->a.msc_addr, msg);
 }
 
-/* Find an MSC by its remote SCCP address */
-static struct bsc_msc_data *get_msc_by_addr(const struct osmo_sccp_addr *msc_addr)
+/* Find an MSC by its remote SCCP address on a given cs7 instance: the same MSC may be reached over several of them, each
+ * with an 'msc' of its own (and a RESET procedure of its own), see the check in osmo_bsc_sigtran_init(). */
+static struct bsc_msc_data *get_msc_by_addr(const struct osmo_ss7_instance *cs7, const struct osmo_sccp_addr *msc_addr)
 {
 	struct bsc_msc_data *msc;
+	uint32_t cs7_id = osmo_ss7_instance_get_id(cs7);
 	llist_for_each_entry(msc, msc_list, entry) {
+		if (msc->a.cs7_instance != cs7_id)
+			continue;
 		if (osmo_sccp_addr_ri_cmp(msc_addr, &msc->a.msc_addr) == 0)
 			return msc;
 	}
@@ -140,16 +144,17 @@ static int handle_data_from_msc(struct gsm_subscriber_connection *conn, struct m
 static int handle_unitdata_from_msc(const struct osmo_sccp_addr *msc_addr, struct msgb *msg,
 				    const struct bsc_sccp_user *user)
 {
-	struct osmo_ss7_instance *ss7;
-	struct bsc_msc_data *msc = get_msc_by_addr(msc_addr);
+	struct osmo_ss7_instance *ss7 = bsc_sccp_user_get_ss7(user);
+	struct bsc_msc_data *msc;
 	int rc = -EINVAL;
+
+	OSMO_ASSERT(ss7);
+	msc = get_msc_by_addr(ss7, msc_addr);
 
 	if (msc) {
 		msg->l3h = msgb_l2(msg);
 		rc = bsc_handle_udt(msc, msg, msgb_l2len(msg));
 	} else {
-		ss7 = bsc_sccp_user_get_ss7(user);
-		OSMO_ASSERT(ss7);
 		LOGP(DMSC, LOGL_NOTICE, "incoming unitdata data from unknown remote address: %s\n",
 		     osmo_sccp_addr_name(ss7, msc_addr));
 	}
@@ -159,7 +164,7 @@ static int handle_unitdata_from_msc(const struct osmo_sccp_addr *msc_addr, struc
 static int handle_notice_ind(struct osmo_ss7_instance *cs7, const struct osmo_scu_notice_param *ni)
 {
 	int rc = 0;
-	struct bsc_msc_data *msc = get_msc_by_addr(&ni->calling_addr);
+	struct bsc_msc_data *msc = get_msc_by_addr(cs7, &ni->calling_addr);
 	if (!msc) {
 		LOGP(DMSC, LOGL_DEBUG, "(calling_addr=%s) N-NOTICE.ind cause=%u='%s' importance=%u didn't match any MSC, ignoring\n",
 		     osmo_sccp_addr_dump(&ni->calling_addr),
@@ -189,7 +194,8 @@ static int handle_notice_ind(struct osmo_ss7_instance *cs7, const struct osmo_sc
 
 static int handle_n_connect_from_msc(struct bsc_sccp_user *user, struct osmo_scu_prim *scu_prim)
 {
-	struct bsc_msc_data *msc = get_msc_by_addr(&scu_prim->u.connect.calling_addr);
+	struct bsc_msc_data *msc = get_msc_by_addr(bsc_sccp_user_get_ss7(user),
+						   &scu_prim->u.connect.calling_addr);
 	struct bsc_sccp_inst *bsc_sccp = bsc_sccp_user_get_bsc_sccp(user);
 	struct gsm_subscriber_connection *conn;
 	int rc = 0;

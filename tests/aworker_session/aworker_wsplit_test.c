@@ -524,7 +524,7 @@ static void test_w(void)
 	CHECK(log_has(&w, "which this link does not carry"));
 	worker_end(&w);
 
-	printf("W12: detaching with a window: the users stay bound for exactly the window, then the report\n");
+	printf("W12: detaching with a window and no connection to release: the window is not waited for\n");
 	worker_start_bin_w(&w, g_bin, INC, AWORKER_IPC_CLASS_CONTROL, 300);
 	WAIT_FOR(w.sup.last.type == AWORKER_IPC_MT_CS7_INFO || w.sup.closed, 10000);
 	s = attach(&w, 21, INC, &fd);
@@ -544,26 +544,23 @@ static void test_w(void)
 		printf("  the data link is closed at once: %s\n", bsc.closed && ms_since(&t0) < 250 ? "yes" : "NO");
 		CHECK(bsc.closed && ms_since(&t0) < 250);
 
-		printf("W13: during the window: a second DETACH is ignored, an ATTACH is refused\n");
-		OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &d, 21) == 0);
-		CHECK(aworker_ipc_link_send(w.sup.link, d, NULL) == 0);
-		pump_ms(30);
-		CHECK(w.sup.n_state == n);
-		s = attach(&w, 22, INC, &fd);
-		print_state("ATTACH(22) during the window", s);
-		CHECK(s->u.state.session_id == 22 && s->u.state.cause == AWORKER_IPC_SC_ATTACH_REFUSED);
-		CHECK(eof_within(fd, 2000));
-		close(fd);
-		n = w.sup.n_state;
 		WAIT_FOR(w.sup.n_state > n, 3000);
 		ms = ms_since(&t0);
-		CHECK(w.sup.n_state == n + 1);
-		print_state("at the end of the window", &w.sup.state);
+		print_state("DETACH(21)", &w.sup.state);
 		printf("  window %u ms; the report came %s\n", w.sup.state.u.state.report.window_ms,
-		       ms >= 290 && ms < 1000 ? "after 300 ms, not before" : "AT THE WRONG TIME");
+		       ms < 250 ? "at once" : "LATE");
 		CHECK(w.sup.state.u.state.session_id == 21 && w.sup.state.u.state.cause == AWORKER_IPC_SC_DETACH_REQ
 		      && w.sup.state.u.state.report.window_ms == 300 && w.sup.state.u.state.users_unbound == 1);
-		CHECK(ms >= 290 && ms < 1000);
+		CHECK(ms < 250);
+
+		printf("W13: a second DETACH of the same session is answered, and changes nothing\n");
+		n = w.sup.n_state;
+		OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &d, 21) == 0);
+		CHECK(aworker_ipc_link_send(w.sup.link, d, NULL) == 0);
+		WAIT_FOR(w.sup.n_state > n, 3000);
+		print_state("DETACH(21) again", &w.sup.state);
+		CHECK(w.sup.n_state == n + 1 && w.sup.state.u.state.session_id == 21
+		      && w.sup.state.u.state.state == AWORKER_IPC_ATT_DETACHED && w.sup.state.u.state.users_unbound == 0);
 	}
 	end_free(&bsc);
 

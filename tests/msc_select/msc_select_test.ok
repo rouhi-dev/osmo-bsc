@@ -1,0 +1,21 @@
+Without a pool: the first msc with the NRI, as ever
+ NRI 1: msc 0: 9, 1: 0, 2: 0, 3: 0, none: 0
+ NRI 2: msc 0: 0, 1: 0, 2: 0, 3: 3, none: 0
+ IMSI: msc 0: 2, 1: 2, 2: 2, 3: 2, none: 0
+With a pool: the links to the MSC share its subscribers by load
+ NRI 1: msc 0: 3, 1: 3, 2: 3, 3: 0, none: 0
+ NRI 1, no load: msc 0: 5, 1: 0, 2: 0, 3: 0, none: 0
+ NRI 2: msc 0: 0, 1: 0, 2: 0, 3: 3, none: 0
+ IMSI: msc 0: 2, 1: 2, 2: 2, 3: 2, none: 0
+msc 1 is not connected
+ NRI 1: msc 0: 4, 1: 0, 2: 4, 3: 0, none: 0
+The worker of msc 0 is SUSPECT
+ NRI 1: msc 0: 0, 1: 4, 2: 4, 3: 0, none: 0
+ IMSI: msc 0: 0, 1: 3, 2: 3, 3: 3, none: 0
+Every worker is SUSPECT: no better choice, so as if none were
+ NRI 1: msc 0: 3, 1: 3, 2: 3, 3: 0, none: 0
+ NRI 2: msc 0: 0, 1: 0, 2: 0, 3: 3, none: 0
+The only healthy link is to an MSC without 'allow-attach' that does not know the subscriber
+ NRI 1: msc 0: 2, 1: 2, 2: 2, 3: 0, none: 0
+ NRI 2: msc 0: 0, 1: 0, 2: 0, 3: 3, none: 0
+PASSED

@@ -204,10 +204,13 @@ static void echo_timer_cb(void *data)
 		LOGC(g_c.echo_misses >= aworker_pool_cfg()->session_echo_misses ? LOGL_ERROR : LOGL_NOTICE,
 		     "the Supervisor did not answer ECHO %u (%u in a row); the workers' data links are not affected\n",
 		     g_c.echo_token, g_c.echo_misses);
-	}
-	if (aworker_ipc_enc_echo(g_c.ctx, &msg, false, ++g_c.echo_token) == 0
-	    && aworker_ipc_link_send(g_c.link, msg, NULL) == 0)
+	} else if (aworker_ipc_enc_echo(g_c.ctx, &msg, false, ++g_c.echo_token) == 0) {
+		/* Only one at a time: queued every interval, they would fill the transmit queue to a stopped Supervisor
+		 * and close the link in the end -- and with it lose the workers, whose data links are fine. */
+		if (aworker_ipc_link_send(g_c.link, msg, NULL) < 0)
+			return;		/* the link closed: session_lost() ran */
 		g_c.echo_outstanding = true;
+	}
 	osmo_timer_schedule(&g_c.echo_timer, aworker_pool_cfg()->session_echo_interval, 0);
 }
 
@@ -323,6 +326,25 @@ static const struct aworker_ipc_link_ops c_ops = {
 	.closed_cb = c_closed_cb,
 };
 
+/* A connection to the Supervisor's socket. Never blocks: with the backlog of a stopped Supervisor full, a blocking
+ * connect() would stop osmo-bsc's event loop until that one runs again; so it is -EAGAIN. \returns the socket or -errno. */
+static int sup_connect(void)
+{
+	struct sockaddr_un sun = { .sun_family = AF_UNIX };
+	int fd, rc;
+
+	OSMO_STRLCPY_ARRAY(sun.sun_path, g_c.path);
+	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0)
+		return -errno;
+	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+		rc = -errno;
+		close(fd);
+		return rc;
+	}
+	return fd;
+}
+
 static void connect_now(void)
 {
 	struct aworker_ipc_link_cfg cfg = {
@@ -334,21 +356,16 @@ static void connect_now(void)
 		.classes = AWORKER_IPC_CLASS_SESSION,
 		.fd_passing = true,		/* WORKER_UP brings a descriptor */
 	};
-	struct sockaddr_un sun = { .sun_family = AF_UNIX };
 	int fd, rc;
 
 	if (g_c.state == C_STOPPED)
 		return;
-	OSMO_STRLCPY_ARRAY(sun.sun_path, g_c.path);
-	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-	if (fd < 0 || connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
-		rc = errno;
-		if (fd >= 0)
-			close(fd);
+	fd = sup_connect();
+	if (fd < 0) {
 		/* Logged when it starts failing and then every 10th time, not every attempt. */
 		if (g_c.attempts++ % 10 == 0)
 			LOGC(LOGL_NOTICE, "cannot connect to the Supervisor at %s: %s; trying again\n", g_c.path,
-			     strerror(rc));
+			     strerror(-fd));
 		session_lost("no connection");
 		return;
 	}
@@ -386,7 +403,10 @@ int aworker_client_start(void *ctx)
 	g_c.state = C_DISCONNECTED;
 	g_c.started = true;
 	LOGC(LOGL_NOTICE, "attaching to the Supervisor at %s\n", g_c.path);
-	connect_now();
+	/* From the event loop, not from here: osmo-bsc daemonizes (-D) in between, and the Supervisor takes the process
+	 * that connects (SO_PEERCRED) for the BSC. That must be the one that stays, or fencing would aim at a pid that
+	 * is gone, or by then another process'. */
+	osmo_timer_schedule(&g_c.retry_timer, 0, 0);
 	return 0;
 }
 
@@ -488,21 +508,15 @@ int aworker_client_forward_reset(unsigned int idx)
 		.log_cat = aworker_log_cat,
 		.classes = AWORKER_IPC_CLASS_SESSION,
 	};
-	struct sockaddr_un sun = { .sun_family = AF_UNIX };
 	int fd, rc;
 
 	if (!g_c.started || g_c.state == C_STOPPED)
 		return -ENODEV;
 	if (g_op.link)
 		return -EBUSY;
-	OSMO_STRLCPY_ARRAY(sun.sun_path, g_c.path);
-	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-	if (fd < 0 || connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
-		rc = -errno;
-		if (fd >= 0)
-			close(fd);
-		return rc;
-	}
+	fd = sup_connect();
+	if (fd < 0)
+		return fd;
 	rc = aworker_ipc_link_alloc(&g_op.link, g_c.ctx, fd, &cfg, &op_ops, NULL);
 	if (rc < 0) {
 		close(fd);

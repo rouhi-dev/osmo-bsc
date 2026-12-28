@@ -99,6 +99,61 @@ A worker configuration file should contain nothing but `cs7` instances and `log`
 refuses to start if it finds an `a-worker-pool` section, and it does not open the VTY, the CTRL
 interface, Abis or any MGW connection.
 
+[[aworker_supervisor_mode]]
+==== Supervisor mode
+
+With `mode supervisor` the workers are not children of OsmoBSC but of a second program, the Supervisor
+(`bsc-aworker`). OsmoBSC attaches to them. The SCTP associations then outlive OsmoBSC: when it stops, crashes or is
+restarted, the workers release the SCCP connections it left behind and keep their ASPs active, and the new OsmoBSC
+attaches to them.
+
+Both programs read the same file, so the transport nodes stay in it, in the `cs7` instance of the worker that owns them:
+
+----
+cs7 instance 0
+ point-code 0.23.3
+ asp asp-w0 2905 0 m3ua
+  ! ...
+ sccp-address msc
+  ! ...
+cs7 instance 1
+ point-code 0.23.4
+ asp asp-w1 2905 0 m3ua
+  ! ...
+a-worker-pool
+ mode supervisor
+ workers 2
+ worker 0 cs7-instance 0
+ worker 1 cs7-instance 1
+ supervisor-socket /run/osmocom/bsc-aworker.sock
+----
+
+Start `bsc-aworker -c osmo-bsc.cfg` first; OsmoBSC waits for it, retrying at intervals of 1 to 5 s. The directory of the
+socket must exist, belong to the user the Supervisor runs as, and be writable by nobody else; OsmoBSC runs as the same
+user or as root. The two compare their configurations when OsmoBSC attaches, and OsmoBSC ends with an error naming the
+first difference. `bsc-aworker --control PATH` with `status`, `reset-worker N`, `fence-session` (kill an OsmoBSC that
+hangs) or `pool-shutdown` controls the Supervisor. The workers end with the Supervisor, and nothing restarts it by
+itself; run it under a service manager.
+
+Additional commands of the `a-worker-pool` node:
+
+`echo-interval <1-3600>`, `echo-misses <1-100>`::
+  The Supervisor sends every worker an ECHO this often; a worker that misses this many in a row is killed and replaced.
+  Defaults 2 and 3.
+`session-echo-interval <1-3600>`, `session-echo-misses <1-100>`::
+  The same between OsmoBSC and the Supervisor, but only reported: nothing is killed. Defaults 2 and 3.
+`detach-release-timeout-ms <0-600000>`::
+  How long a detaching worker waits for the MSCs to confirm the releases of the connections OsmoBSC left, at most. The
+  detach ends as soon as all are confirmed. Default 2000.
+
+[[aworker_selection]]
+==== Several workers towards one MSC
+
+Two `msc` nodes on different `cs7` instances may name the same MSC, that is, the same `sccp-address` point code and the
+same `nri` ranges. New connections then use the link with the fewest connections. A worker that no longer answers its
+ECHO (SUSPECT) gets no new connection while another link can serve the subscriber. An established connection never moves
+to another worker.
+
 ==== VTY commands
 
 The `a-worker-pool` node has these commands. All of them take effect at the next start of OsmoBSC:
@@ -268,7 +323,7 @@ message and 255 octets in a connection-oriented one, which is what the installed
 transmit path encodes correctly. Larger messages are rejected before anything is sent, in the main
 process and again in the worker.
 
-Daemonizing:: `-D` / `--daemonize` cannot be used with an A-worker pool. Daemonizing forks away the
+Daemonizing:: `-D` / `--daemonize` cannot be used with an A-worker pool, except in supervisor mode. Daemonizing forks away the
 process that started the workers, which could then neither be collected nor restarted. Run OsmoBSC in
 the foreground, for example with a systemd unit of `Type=simple`. OsmoBSC refuses to start if both are
 configured.

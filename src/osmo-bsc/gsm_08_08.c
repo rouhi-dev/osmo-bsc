@@ -42,6 +42,7 @@
 #include <osmocom/gsm/gsm23236.h>
 
 #include <osmocom/bsc/osmo_bsc_sigtran.h>
+#include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/bts.h>
 
 #define LOG_COMPL_L3(pdisc, mtype, loglevel, format, args...) \
@@ -168,14 +169,54 @@ static bool is_msc_usable(struct bsc_msc_data *msc, bool is_emerg)
 	return true;
 }
 
+/* The SCCP connections (subscriber connections) towards an MSC entry, i.e. the load of its A link. */
+static unsigned int msc_num_conns(const struct gsm_network *net, const struct bsc_msc_data *msc)
+{
+	const struct gsm_subscriber_connection *conn;
+	unsigned int n = 0;
+
+	llist_for_each_entry(conn, &net->subscr_conns, entry)
+		n += conn->sccp.msc == msc;
+	return n;
+}
+
+/* A-worker pool: several A links, each with a worker and an 'msc' entry of its own, may lead to one MSC. Then its NRIs
+ * are configured in each of these entries, and the first one would get every subscriber it knows. \returns the entry
+ * for the same MSC as \a first, matching the same NRI, whose link carries the fewest connections (first, if equal). */
+static struct bsc_msc_data *least_loaded_link(const struct gsm_network *net, struct bsc_msc_data *first, int16_t nri_v,
+					      bool is_emerg, bool avoid_suspect)
+{
+	struct bsc_msc_data *msc, *best = first;
+	unsigned int n, best_n = 0;
+
+	if (!aworker_pool_enabled())
+		return first;
+	llist_for_each_entry(msc, &net->mscs, entry) {
+		if (msc == first || osmo_sccp_addr_ri_cmp(&msc->a.msc_addr, &first->a.msc_addr)
+		    || !osmo_nri_v_matches_ranges(nri_v, msc->nri_ranges) || !is_msc_usable(msc, is_emerg)
+		    || (avoid_suspect && aworker_pool_cs7_suspect(msc->a.cs7_instance)))
+			continue;
+		if (best == first)
+			best_n = msc_num_conns(net, first);
+		n = msc_num_conns(net, msc);
+		if (n < best_n) {
+			best = msc;
+			best_n = n;
+		}
+	}
+	return best;
+}
+
 /* Decide which MSC to forward this Complete Layer 3 request to.
  * a) If the subscriber was previously paged from a particular MSC, that MSC shall receive the Paging Response.
  * b) If the message contains an NRI indicating a particular MSC and the MSC is connected, that MSC shall handle this
  *    conn.
  * c) All other cases distribute the messages across connected MSCs in a round-robin fashion.
+ * With an A-worker pool, an MSC whose worker is SUSPECT (it does not answer, and is replaced soon unless it does) is passed
+ * over as if it were not connected, as long as there is another one to choose.
  */
-static struct bsc_msc_data *bsc_find_msc(struct gsm_subscriber_connection *conn, const struct osmo_mobile_identity *mi,
-					 bool is_emerg, bool from_other_plmn)
+struct bsc_msc_data *bsc_find_msc(struct gsm_subscriber_connection *conn, const struct osmo_mobile_identity *mi,
+				  bool is_emerg, bool from_other_plmn)
 {
 	struct gsm_network *net = conn->network;
 	struct bsc_msc_data *msc;
@@ -185,6 +226,7 @@ static struct bsc_msc_data *bsc_find_msc(struct gsm_subscriber_connection *conn,
 	unsigned int round_robin_next_nr;
 	int16_t nri_v = -1;
 	bool is_null_nri = false;
+	bool avoid_suspect = false;
 
 #define LOG_NRI(LOGLEVEL, FORMAT, ARGS...) \
 	LOGP(DMSC, LOGLEVEL, "%s NRI(%d)=0x%x=%d: " FORMAT, osmo_mobile_identity_to_str_c(OTC_SELECT, mi), \
@@ -209,16 +251,24 @@ static struct bsc_msc_data *bsc_find_msc(struct gsm_subscriber_connection *conn,
 		}
 	}
 
+	llist_for_each_entry(msc, &net->mscs, entry) {
+		if (is_msc_usable(msc, is_emerg) && !aworker_pool_cs7_suspect(msc->a.cs7_instance)
+		    && (msc->allow_attach || (nri_v >= 0 && osmo_nri_v_matches_ranges(nri_v, msc->nri_ranges))))
+			avoid_suspect = true;
+	}
+
 	/* Iterate MSCs to find one that matches the extracted NRI, and the next round-robin target for the case no NRI
 	 * match is found. */
 	round_robin_next_nr = (is_emerg ? net->mscs_round_robin_next_emerg_nr : net->mscs_round_robin_next_nr);
 	llist_for_each_entry(msc, &net->mscs, entry) {
 		bool nri_matches_msc = (nri_v >= 0 && osmo_nri_v_matches_ranges(nri_v, msc->nri_ranges));
 
-		if (!is_msc_usable(msc, is_emerg)) {
+		bool suspect = avoid_suspect && aworker_pool_cs7_suspect(msc->a.cs7_instance);
+
+		if (!is_msc_usable(msc, is_emerg) || suspect) {
 			if (nri_matches_msc) {
-				LOG_NRI(LOGL_DEBUG, "matches msc %d, but this MSC is currently not connected\n",
-					msc->nr);
+				LOG_NRI(LOGL_DEBUG, "matches msc %d, but this MSC %s\n", msc->nr,
+					suspect ? "is behind a SUSPECT A-worker" : "is currently not connected");
 				rate_ctr_inc(rate_ctr_group_get_ctr(msc->msc_ctrs, MSC_CTR_MSCPOOL_SUBSCR_ATTACH_LOST));
 			}
 			continue;
@@ -230,6 +280,7 @@ static struct bsc_msc_data *bsc_find_msc(struct gsm_subscriber_connection *conn,
 				LOG_NRI(LOGL_DEBUG, "matches msc %d, but this NRI is also configured as NULL-NRI\n",
 					msc->nr);
 			} else {
+				msc = least_loaded_link(net, msc, nri_v, is_emerg, avoid_suspect);
 				LOG_NRI(LOGL_DEBUG, "matches msc %d\n", msc->nr);
 				rate_ctr_inc(rate_ctr_group_get_ctr(msc->msc_ctrs, MSC_CTR_MSCPOOL_SUBSCR_KNOWN));
 				if (is_emerg) {

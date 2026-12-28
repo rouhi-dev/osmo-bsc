@@ -271,6 +271,19 @@ static int client_main(const char *cfg, unsigned int seconds)
 		return 4;
 	printf("started\n");
 	fflush(stdout);
+	if (getenv("AWORKER_CLIENT_FORK")) {
+		/* As osmo-bsc -D: the process that goes on is not the one that started the client. */
+		pid_t pid = fork();
+		int status;
+		OSMO_ASSERT(pid >= 0);
+		if (pid) {
+			waitpid(pid, &status, 0);
+			_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 97);
+		}
+		prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+		printf("daemon pid %ld\n", (long)getpid());
+		fflush(stdout);
+	}
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (!g_stop && ms_since(&t0) < seconds * 1000)
 		osmo_select_main(0);
@@ -527,6 +540,26 @@ static void test_c(const char *cfg, unsigned int port)
 	kill(c1.pid, SIGTERM);
 	CHECK(proc_wait(&c1, 10000) == 0);
 
+	printf("C9: the client goes on in a forked process (osmo-bsc -D): that one is the session's BSC\n");
+	setenv("AWORKER_CLIENT_FORK", "1", 1);
+	client_start(&c1, "c9", cfg, 60);
+	unsetenv("AWORKER_CLIENT_FORK");
+	CHECK(wait_out(&c1, "bound 1 result 0", 10000));
+	{
+		const char *d = strstr(slurp(c1.out), "daemon pid ");
+		long dpid = d ? atol(d + 11) : 0;
+		char want[64];
+
+		snprintf(want, sizeof(want), "BSC pid %ld uid", dpid);
+		printf("  the Supervisor names the forked process: %s, fencing %s\n", dpid && status_has(want) ? "yes" : "NO",
+		       status_has("fencing available") ? "available" : "UNAVAILABLE");
+		CHECK(dpid && status_has(want) && status_has("fencing available"));
+		if (dpid)
+			kill(dpid, SIGTERM);
+	}
+	CHECK(proc_wait(&c1, 10000) == 0);
+	CHECK(wait_status("session: CLOSED", 5000));
+
 	printf("C8: another configuration (restart-delay 2): refused config-mismatch, the client exits 1\n");
 	snprintf(bad, sizeof(bad), "%s/bad.cfg", g_dir);
 	write_cfg(bad, port, " restart-delay 2\n");
@@ -539,6 +572,43 @@ static void test_c(const char *cfg, unsigned int port)
 
 	kill(sup.pid, SIGTERM);
 	CHECK(proc_wait(&sup, 15000) == 0);
+}
+
+/* A Supervisor that is stopped, its backlog full: connect() must not block the client. */
+static void test_backlog(unsigned int port)
+{
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	char cfg[400], sock[400];
+	struct proc c;
+	int lfd, fd[8], rc;
+	unsigned int i, n = 0;
+
+	printf("C10: the socket's backlog is full: the client's event loop goes on\n");
+	snprintf(sock, sizeof(sock), "%s", g_sock);
+	snprintf(g_sock, sizeof(g_sock), "%s/full.sock", g_dir);
+	snprintf(cfg, sizeof(cfg), "%s/full.cfg", g_dir);
+	write_cfg(cfg, port, NULL);
+	OSMO_STRLCPY_ARRAY(a.sun_path, g_sock);
+	lfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+	OSMO_ASSERT(lfd >= 0 && bind(lfd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(lfd, 0) == 0);
+	for (i = 0; i < ARRAY_SIZE(fd); i++) {
+		fd[n] = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+		rc = connect(fd[n++], (struct sockaddr *)&a, sizeof(a));
+		if (rc < 0)
+			break;
+	}
+	OSMO_ASSERT(rc < 0 && errno == EAGAIN);
+	client_start(&c, "c10", cfg, 60);
+	CHECK(wait_out(&c, "started", 5000));
+	pump_ms(500);
+	kill(c.pid, SIGTERM);
+	rc = proc_wait(&c, 5000);
+	printf("  a planned stop is handled: %s\n", rc == 0 ? "yes" : "NO (blocked)");
+	CHECK(rc == 0);
+	while (n)
+		close(fd[--n]);
+	close(lfd);
+	snprintf(g_sock, sizeof(g_sock), "%s", sock);
 }
 
 int main(int argc, char **argv)
@@ -573,6 +643,7 @@ int main(int argc, char **argv)
 	write_cfg(cfg, port, NULL);
 
 	test_c(cfg, port);
+	test_backlog(port);
 
 	if (!failures) {
 		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);

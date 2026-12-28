@@ -201,6 +201,7 @@ static struct {
 	char exitlog[PATH_MAX];		/*!< if set: how this worker ended ("goodbye" or "eof") */
 	char termlog[PATH_MAX + 8];		/*!< with exitlog: created if SIGTERM arrives */
 	unsigned int linger_ms;		/*!< on GOODBYE, exit only after this long (a worker shutting down) */
+	struct osmo_timer_list state_timer;	/*!< with linger_ms: an unsolicited STATE */
 	bool exit_config;		/*!< behave like a worker that cannot use its config file */
 	bool no_cs7;			/*!< never send CS7_INFO: the worker never becomes READY */
 	bool cs7_on_usr2;		/*!< send CS7_INFO only once SIGUSR2 arrives: READY when the test says so */
@@ -227,11 +228,24 @@ static void fw_send_cs7(struct aworker_ipc_link *link)
 	aworker_ipc_link_send(link, rec, NULL);
 }
 
+/* A worker that lost its BSC reports its detach by itself, also to a Supervisor that is about to stop. */
+static void fw_state_cb(void *link)
+{
+	struct msgb *msg;
+
+	OSMO_ASSERT(aworker_ipc_enc_state(ctx, &msg, 1, AWORKER_IPC_ATT_DETACHED, AWORKER_IPC_SC_DATA_EOF, 0) == 0);
+	aworker_ipc_link_send(link, msg, NULL);
+}
+
 static void fw_ready_cb(struct aworker_ipc_link *link, const struct aworker_ipc_hello *peer)
 {
 	if (fw.no_cs7 || fw.cs7_on_usr2)
 		return;
 	fw_send_cs7(link);
+	if (fw.linger_ms) {
+		osmo_timer_setup(&fw.state_timer, fw_state_cb, link);
+		osmo_timer_schedule(&fw.state_timer, 0, 100 * 1000);
+	}
 }
 
 static void fw_rx_cb(struct aworker_ipc_link *link, const struct aworker_ipc_msg *m)
@@ -1113,6 +1127,8 @@ static void run_shutdown(char **argv, const char *const *extra, struct shutdown_
 		osmo_select_shutdown_request();
 		while (!osmo_select_shutdown_done())
 			osmo_select_main_ctx(0);
+		if (extra[0][0])
+			usleep(300 * 1000);	/* the workers' STATE waits unread */
 		t0 = now_ms();
 		aworker_pool_stop();
 		res->stop_ms = now_ms() - t0;
@@ -1177,7 +1193,7 @@ static void test_p6_stop_waits_for_goodbye(char **argv)
 	struct shutdown_result res = {};
 	unsigned int i;
 
-	printf("P6: the workers take a while to exit after GOODBYE\n");
+	printf("P6: the workers report a detach just before, and take a while to exit after GOODBYE\n");
 	clear_exitlogs();
 	run_shutdown(argv, extra, &res);
 	for (i = 0; i < 2; i++)

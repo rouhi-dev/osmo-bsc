@@ -263,6 +263,7 @@ AC_OUTPUT(
     tests/codec_pref/Makefile
     tests/gsm0408/Makefile
     tests/handover/Makefile
+    tests/msc_select/Makefile
     tests/nanobts_omlattr/Makefile
     tests/paging/Makefile
     tests/sccp_backend/Makefile

@@ -289,6 +289,9 @@ bool aworker_pool_shutdown_was_fatal(void);
 /*! What the worker that owns cs7 instance \a cs7_id reported about it in CS7_INFO.
  * \returns true and fills *out, or false if no ready worker owns that instance. */
 bool aworker_pool_cs7_info(uint32_t cs7_id, struct aworker_ipc_cs7_entry *out);
+/*! Whether the worker that owns cs7 instance \a cs7_id is SUSPECT: READY, but its last ECHO went unanswered. New
+ * connections go elsewhere if they can. False without a pool, or if no ready worker owns that instance. */
+bool aworker_pool_cs7_suspect(uint32_t cs7_id);
 void aworker_pool_dump_vty(struct vty *vty);
 /*! Number of workers of the running pool (0 if no pool is running). */
 unsigned int aworker_pool_num_workers(void);

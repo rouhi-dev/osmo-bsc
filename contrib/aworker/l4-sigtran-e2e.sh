@@ -26,7 +26,7 @@ trap cleanup EXIT
 res() { if [[ $1 == 0 ]]; then PASS=$((PASS + 1)); echo "[PASS] $2"; else FAIL=$((FAIL + 1)); echo "[FAIL] $2"; fi; }
 check() { local d=$1; shift; "$@"; res $? "$d"; }
 # a step the rest depends on: on failure, stop here
-require() { local d=$1; shift; "$@"; res $? "$d" || { echo "stopping: '$d' failed; logs in $D"; exit 1; }; }
+require() { local d=$1 rc; shift; "$@"; rc=$?; res $rc "$d"; ((rc == 0)) || { echo "stopping: '$d' failed; logs in $D"; exit 1; }; }
 # wait for our child pid to end within s seconds; one that does not is killed (and reported). Wait status in RS
 # (not echoed: in a $(...) subshell the pid would not be a child, and wait could not report it).
 reap() {

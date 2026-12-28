@@ -39,7 +39,8 @@
 struct vty;
 
 #define AWORKER_CLIENT_RETRY_MIN_MS	1000
-#define AWORKER_CLIENT_RETRY_MAX_MS	30000
+/* A local connect() costs next to nothing, while the A interface is down for as long as this waits on. */
+#define AWORKER_CLIENT_RETRY_MAX_MS	5000
 
 /*! Start the pool in client mode and the session client. \returns 0, or -errno (no pool, no canonical document). */
 int aworker_client_start(void *ctx);

@@ -14,6 +14,10 @@ C6: pool shutdown by the operator: the client is told, loses the workers and kee
   client: SESSION_CLOSE (pool shutdown); still running: yes
 C7: no Supervisor yet: the client keeps trying with the backoff and attaches once it is there
   attached after the Supervisor came: yes
+C9: the client goes on in a forked process (osmo-bsc -D): that one is the session's BSC
+  the Supervisor names the forked process: yes, fencing available
 C8: another configuration (restart-delay 2): refused config-mismatch, the client exits 1
   exit 1; the reason names the differing line
+C10: the socket's backlog is full: the client's event loop goes on
+  a planned stop is handled: yes
 PASSED

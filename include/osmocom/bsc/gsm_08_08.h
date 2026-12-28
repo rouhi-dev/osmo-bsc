@@ -5,7 +5,11 @@
 #include <stdint.h>
 
 struct gsm_subscriber_connection;
+struct osmo_mobile_identity;
+struct bsc_msc_data;
 
+struct bsc_msc_data *bsc_find_msc(struct gsm_subscriber_connection *conn, const struct osmo_mobile_identity *mi,
+				  bool is_emerg, bool from_other_plmn);
 void bsc_sapi_n_reject(struct gsm_subscriber_connection *conn, uint8_t dlci, enum gsm0808_cause cause);
 void bsc_cipher_mode_compl(struct gsm_subscriber_connection *conn, struct msgb *msg, uint8_t chosen_a5_n);
 int bsc_compl_l3(struct gsm_lchan *lchan, struct msgb *msg, uint16_t chosen_channel);

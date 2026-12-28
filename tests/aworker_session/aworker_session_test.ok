@@ -44,6 +44,8 @@ X7: an UNRESPONSIVE BSC: nothing happens to the workers, and no second BSC is ad
     worker 0: READY, incarnation 1, attached session 103, liveness ok
     worker 1: READY, incarnation 1, attached session 103, liveness ok
   answering again: ACTIVE
+X7b: ECHOs do not pile up while the BSC does not read
+  after 4.5 s: one record waiting
 X8: fencing: SIGKILL through the pidfd, exit confirmed, CLOSING once, then a new BSC is admitted
   FENCE_SESSION: rc 0, fenced (exit confirmed, or its EOF first)
   FENCE_SESSION without a session: rc -2 (no session to fence (CLOSED))
@@ -56,7 +58,7 @@ X10b: a hung worker (SIGSTOP): SUSPECT, then lost (liveness) and replaced; nothi
   the stopped process was killed and collected; WORKER_UP for its replacement (incarnation +1), attached
   worker 0: same pid, never SUSPECT, its data link open; the session ACTIVE (never UNRESPONSIVE)
 X11: SESSION_CLOSE immediately followed by EOF: CLOSING entered once
-  exactly one more CLOSING (was 107)
+  exactly one more CLOSING (was 108)
 X9: the BSC is SIGKILLed: each worker sees EOF on its data link by itself (DETACH delayed by 3 s)
   worker 0: its data endpoint is held by 1 process (the worker), the BSC end by the BSC only
   worker 1: its data endpoint is held by 1 process (the worker), the BSC end by the BSC only

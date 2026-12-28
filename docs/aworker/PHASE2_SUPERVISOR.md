@@ -1060,7 +1060,7 @@ a new Supervisor (started by external tooling) → fresh pool → session → RE
 `aworker_pool_stop()` path: GOODBYE flush, grace period, SIGTERM/SIGKILL, collection [V, 2a-1].
 
 **As implemented (S2-7; `aworker_client.c`, `aworker_pool.c` client mode, `osmo_bsc_main.c`):** the BSC lines above
-hold. It connects with a backoff of 1 s, doubling up to 30 s; SESSION_OPEN carries the canonical document in a sealed
+hold. It connects with a backoff of 1 s, doubling up to 5 s; SESSION_OPEN carries the canonical document in a sealed
 memfd. On WORKER_UP the client-mode pool sets up that worker's data link (asserting boot nonce, incarnation and
 session); the worker is READY once that handshake completed and its cs7 entries match the configuration, then
 `aworker_users.c` binds and RESET follows. WORKER_DOWN, the data link's end or the session's end make its users

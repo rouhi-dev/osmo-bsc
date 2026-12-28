@@ -936,6 +936,23 @@ static void ra(struct worker *w, const char *after)
 	CHECK(w->window_ms == 0 || w->sup.state.u.state.report.confirmed == 1);
 }
 
+/* The worker's resident memory in KiB, 0 if it cannot be read. */
+static long worker_rss_kb(const struct worker *w)
+{
+	char path[64];
+	long size, rss = 0;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%ld/statm", (long)w->pid);
+	f = fopen(path, "r");
+	if (f) {
+		if (fscanf(f, "%ld %ld", &size, &rss) != 2)
+			rss = 0;
+		fclose(f);
+	}
+	return rss * (sysconf(_SC_PAGESIZE) / 1024);
+}
+
 /* The worker's own latency lines ("released, gone N ms after the request") into the measurement file. */
 static void measure_worker_latencies(const struct worker *w, const char *label)
 {
@@ -979,6 +996,9 @@ static void case_a1(struct worker *w, unsigned int n, const char *label, bool pr
 	if (print) {
 		printf("  peer saw: %s\n", peer_seq(from));
 		print_report(label, w);
+		printf("  the report came %s\n", ms >= 0 && ms < w->window_ms / 2
+		       ? "with the last confirmation, before the window's end" : "LATE");
+		CHECK(ms >= 0 && ms < w->window_ms / 2);
 	}
 	CHECK(peer_count(S_RLSD, from) == n && rlsd_first(from));
 	CHECK(w->sup.state.u.state.report.confirmed == n && w->sup.state.u.state.report.unconfirmed == 0);
@@ -1068,6 +1088,36 @@ static void cases_window(void)
 	printf("  a CC after the unbind: the worker answers %s\n", peer_seq(from));
 	ra(&w, "P1");
 
+	printf("P3: as P1, but the CC comes within the window\n");
+	CHECK(attach(&w));
+	P.auto_cc = false;
+	P.auto_rlc = true;
+	cr_from = P.n_rx;
+	bsc_cr(&w, ++g_conn_id);
+	WAIT_FOR(peer_count(S_CR, cr_from) == 1, 3000);
+	from = P.n_rx;
+	{
+		struct msgb *msg;
+		unsigned int n = w.sup.n_state;
+		struct timespec t0;
+
+		now(&t0);
+		OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &msg, w.session) == 0);
+		CHECK(aworker_ipc_link_send(w.sup.link, msg, NULL) == 0);
+		pump_ms(100);
+		CHECK(w.sup.n_state == n);	/* still waiting for the CC */
+		peer_tx_cc(peer_cr_src(cr_from, 0), ++P.next_lr);
+		WAIT_FOR(w.sup.n_state > n, 3000);
+		ms = ms_since(&t0);
+		end_free(&w.bsc);
+	}
+	printf("  peer saw after its CC: %s\n", peer_seq(from));
+	print_report("P3", &w);
+	printf("  the report came %s\n", ms >= 100 && ms < 400 ? "once that release was over, before the window's end"
+	       : "AT THE WRONG TIME");
+	CHECK(peer_count(S_RLSD, from) == 1 && peer_count(S_ERR, from) == 0 && ms >= 100 && ms < 400);
+	ra(&w, "P3");
+
 	printf("P2: the MSC's CR delivered to the BSC, not answered\n");
 	CHECK(attach(&w));
 	i = w.bsc.n_conn_ind;
@@ -1123,8 +1173,10 @@ static void cases_window(void)
 	P.rlc_delay_ms = 0;
 	ra(&w, "D1");
 
-	printf("U2: during the window: the MSC's CR, SST and UDT\n");
+	printf("U2: during the window (held by a connection whose RLC is withheld): the MSC's CR, SST and UDT\n");
 	CHECK(attach(&w));
+	CHECK(open_active(&w, 1) == 1);
+	P.auto_rlc = false;
 	{
 		struct msgb *msg;
 		uint8_t d[3] = { 0x00, 0x01, 0x02 };
@@ -1146,6 +1198,7 @@ static void cases_window(void)
 		end_free(&w.bsc);
 		print_report("U2", &w);
 		CHECK(w.sup.state.u.state.report.refused_new == 1 && w.sup.state.u.state.report.dropped_connectionless == 1);
+		CHECK(ms_since(&t0) >= 490);
 	}
 
 	printf("U1: after the unbind: UDT, CR and SST to SSN 254; no SSP at the unbind\n");
@@ -1163,6 +1216,45 @@ static void cases_window(void)
 		CHECK(peer_count_scmg(2, 0) == 0);
 	}
 	ra(&w, "U1/U2");
+
+	printf("U3: during the window: a second DETACH is ignored, an ATTACH is refused\n");
+	CHECK(attach(&w));
+	CHECK(open_active(&w, 1) == 1);
+	P.auto_rlc = false;
+	{
+		struct msgb *msg;
+		unsigned int n = w.sup.n_state;
+		uint32_t old = w.session;
+		struct timespec t0;
+
+		now(&t0);
+		for (i = 0; i < 2; i++) {
+			OSMO_ASSERT(aworker_ipc_enc_detach(ctx, &msg, old) == 0);
+			CHECK(aworker_ipc_link_send(w.sup.link, msg, NULL) == 0);
+		}
+		pump_ms(100);
+		CHECK(w.sup.n_state == n);
+		end_free(&w.bsc);
+		CHECK(!attach(&w));
+		printf("  ATTACH to the next session: %s\n", aworker_ipc_state_cause_name(w.sup.state.u.state.cause));
+		CHECK(w.sup.state.u.state.cause == AWORKER_IPC_SC_ATTACH_REFUSED
+		      && w.sup.state.u.state.session_id == old + 1);
+		n = w.sup.n_state;
+		WAIT_FOR(w.sup.n_state > n, 3000);
+		print_report("U3", &w);
+		CHECK(w.sup.state.u.state.session_id == old && ms_since(&t0) >= 490);
+		pump_ms(100);
+		CHECK(w.sup.n_state == n + 1);	/* one report only */
+	}
+	ra(&w, "U3");
+
+	printf("E2: no connection at the detach: nothing to wait for\n");
+	CHECK(attach(&w));
+	ms = detach(&w, 5000);
+	print_report("E2", &w);
+	printf("  the report came %s\n", ms >= 0 && ms < 100 ? "at once" : "LATE");
+	CHECK(ms >= 0 && ms < 100);
+	ra(&w, "E2");
 
 	printf("T1: the transport is down at the detach\n");
 	CHECK(attach(&w));
@@ -1206,6 +1298,42 @@ static void case_e1(void)
 	i = w.sup.state.u.state.report.confirmed + w.sup.state.u.state.report.unconfirmed;
 	CHECK(i == 3 && ms < 200);
 	ra(&w, "E1");
+	worker_stop(&w);
+}
+
+/* Connections the BSC released are not remembered once they are gone. */
+static void case_l1(void)
+{
+	const unsigned int warm = 2000, total = 12000, batch = 100;
+	struct worker w;
+	unsigned int i, k, first;
+	long rss = 0, grown;
+
+	printf("L1: %u connections opened and released by the BSC, one session\n", total);
+	worker_start(&w, 500, NULL);
+	CHECK(attach(&w));
+	P.auto_rlc = true;
+	for (i = 0; i < total && !failures; i += batch) {
+		P.n_rx = 0;
+		first = g_conn_id + 1;
+		CHECK(open_active(&w, batch) == batch);
+		for (k = 0; k < batch; k++)
+			bsc_disconn(&w, first + k);
+		WAIT_FOR(peer_count(S_RLSD, 0) == batch, 5000);
+		CHECK(peer_count(S_RLSD, 0) == batch);
+		if (i + batch == warm)
+			rss = worker_rss_kb(&w);
+	}
+	pump_ms(100);
+	grown = worker_rss_kb(&w) - rss;
+	MEASURE("L1 rss_kb %ld grown_kb %ld\n", rss, grown);
+	/* 10000 records of a connection each would be about 2 MiB */
+	printf("  the worker's memory after the first %u: %s\n", warm, rss && grown < 600 ? "does not grow" : "GROWS");
+	CHECK(rss && grown < 600);
+	P.n_rx = 0;
+	detach(&w, 3000);
+	print_report("L1", &w);
+	CHECK(w.sup.state.u.state.report.confirmed + w.sup.state.u.state.report.unconfirmed == 0);
 	worker_stop(&w);
 }
 
@@ -1290,6 +1418,7 @@ int main(int argc, char **argv)
 		cases_window();
 		case_e1();
 		case_r1();
+		case_l1();
 	}
 
 	if (!failures) {

@@ -340,6 +340,10 @@ static void attach_worker(unsigned int idx)
 		rc = conn_send(g_s.conn, msg, sp[1], &seq);
 	if (rc < 0) {
 		LOGS(LOGL_ERROR, "worker %u: cannot send WORKER_UP to the BSC: %s; detaching it\n", idx, strerror(-rc));
+		/* A failed send ends the session (session_close()), which detaches the worker -- it may even be gone by
+		 * now: marking it DETACHING again would keep the session CLOSING, and every BSC refused, for good. */
+		if (sw->att != AWORKER_IPC_ATT_ATTACHING)
+			return;
 		sw->att = AWORKER_IPC_ATT_DETACHING;
 		send_detach(idx);
 		return;
@@ -379,6 +383,11 @@ static void session_rx_state(struct aworker *w, const struct aworker_ipc_msg *m)
 	LOGS(LOGL_INFO, "worker %u: STATE session %u %s (%s), %u user(s) unbound\n", w->idx, m->u.state.session_id,
 	     aworker_ipc_attach_state_name(m->u.state.state), aworker_ipc_state_cause_name(cause),
 	     m->u.state.users_unbound);
+	if (sw->att == AWORKER_IPC_ATT_NONE || m->u.state.session_id != sw->session) {
+		/* E.g. the answer to a DETACH that crossed the STATE of a worker which had detached by itself. */
+		LOGS(LOGL_INFO, "worker %u: STATE for session %u is stale; ignored\n", w->idx, m->u.state.session_id);
+		return;
+	}
 	if (m->u.state.state == AWORKER_IPC_ATT_DETACHED && cause != AWORKER_IPC_SC_ATTACH_REFUSED) {
 		const struct aworker_ipc_detach_report *r = &m->u.state.report;
 		LOGS(LOGL_NOTICE, "worker %u detach report for session %u: window %u ms; releases %u confirmed, %u"
@@ -386,10 +395,6 @@ static void session_rx_state(struct aworker *w, const struct aworker_ipc_msg *m)
 		     " %u connectionless dropped; %u user(s) unbound\n", w->idx, m->u.state.session_id, r->window_ms,
 		     r->confirmed, r->unconfirmed, r->not_issued, r->not_issued_transport_down, r->pending_conn_conf,
 		     r->refused_incoming, r->refused_new, r->dropped_connectionless, r->users_unbound);
-	}
-	if (sw->att == AWORKER_IPC_ATT_NONE || m->u.state.session_id != sw->session) {
-		LOGS(LOGL_INFO, "worker %u: STATE for session %u is stale; ignored\n", w->idx, m->u.state.session_id);
-		return;
 	}
 	switch (cause) {
 	case AWORKER_IPC_SC_ATTACH_OK:
@@ -557,10 +562,15 @@ static void echo_timer_cb(void *data)
 			LOGS(LOGL_ERROR, "session %u: %u session ECHOs unanswered in a row (session-echo-misses): no"
 			     " action on the session or the workers (D-S12); it ends by an answer, the BSC's end, or"
 			     " fencing\n", g_s.id, g_s.misses);
-	}
-	if (aworker_ipc_enc_echo(g_s.ctx, &msg, false, ++g_s.echo_token) == 0
-	    && conn_send(g_s.conn, msg, -1, NULL) == 0)
+	} else if (aworker_ipc_enc_echo(g_s.ctx, &msg, false, ++g_s.echo_token) == 0
+		   && conn_send(g_s.conn, msg, -1, NULL) == 0) {
+		/* Only one at a time: a stopped BSC reads nothing, and an ECHO queued every interval would fill the
+		 * link's transmit queue in the end. That closes it -- and with it the session of a BSC that is still
+		 * there, which nothing but its end or fencing may do. */
 		g_s.echo_outstanding = true;
+	}
+	if (g_s.state != S_ACTIVE && g_s.state != S_UNRESPONSIVE)
+		return;		/* the send failed: CLOSING */
 	osmo_timer_schedule(&g_s.echo_timer, aworker_pool_cfg()->session_echo_interval, 0);
 }
 

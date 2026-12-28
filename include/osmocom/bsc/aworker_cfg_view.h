@@ -133,44 +133,10 @@ int aworker_cfg_model_build_buf(void *ctx, const char *name, const char *buf, si
  * With an A-worker, each process opens and reads osmo-bsc.cfg exactly once. The model, the views and the worker's snapshot
  * are made from that one buffer, so they cannot disagree because the file changed between two reads.
  *
- * A change WHILE the file is read is detected on a best-effort basis, not prevented: no user-space method gives an
- * atomic snapshot of a file that another process writes in place without cooperating (locking). The read is refused
- * if, between before and after, the open file's device, inode, size, modification time or change time (nanoseconds)
- * changed, if the path no longer names that inode, if the file ended early or went on past its size, or if a second
- * pass over the contents differs from the first. A write that changes none of these (for example within one timestamp
- * tick, restoring the same size, before the second pass reads that region) is not detected. */
-
-/*! The first line of a configuration text that is a 'log file' or 'no log file' command, at any depth, read with the
- * parser's rules; 0 if there is none. A worker's view must have none (D-2): aworker_cfg_model_view() checks every
- * worker view it makes with this and returns NULL rather than such a view. */
-unsigned int aworker_cfg_view_log_file_line(const char *text, size_t len);
-
-/* WORKER-VIEW CHECK
- * =================
- *
- * A worker in snapshot mode does not take its view on trust: before anything of it is parsed (parsing an asp, as or
- * listen node starts that transport at once), the text is checked with aworker_cfg_check_worker_view(), from a model
- * of its own built with the parser's rules (aworker_cfg_model_build_buf()), independent of the view builder:
- *
- *  - size: not empty, at most AWORKER_CFG_SNAPSHOT_MAX octets (D-5);
- *  - the 'a-worker' section has 'cs7-instance <X>';
- *  - exactly one 'cs7 instance <X>' section, with at least one asp, as or listen node;
- *  - no other cs7 instance, and no other section than those a worker view is made of: 'log <target>' sections,
- *    top-level 'no log <target>' commands, 'a-worker' and its own cs7 instance (see VIEWS above);
- *  - no 'log file' / 'no log file' at any depth (D-2); 'log' / 'no log' only at the top level; 'logging ...' only
- *    inside a 'log <target>' section;
- *  - no line the parser would refuse for its indentation, no line longer than the parser reads at once, and no
- *    'exit' / 'end' (the node structure must follow from the indentation alone).
- *
- * Every problem is reported with its line; a view with any problem must not be parsed at all. */
+ * A file that is written to while it is read is refused if its size or modification time shows it. */
 
 /*! Largest worker view (snapshot) accepted (D-5): exactly this many octets are accepted, one more is refused. */
 #define AWORKER_CFG_SNAPSHOT_MAX	(1024u * 1024)
-
-/*! Check \a len octets of \a text as the worker's view (see above), before it is parsed.
- * \returns the number of problems found (0: the view may be parsed); at most \a max of them are written to \a out. */
-unsigned int aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
-					   unsigned int max);
 
 /*! Largest source configuration accepted (U-2). Each worker snapshot has its own, smaller limit. */
 #define AWORKER_CFG_SOURCE_MAX	(16u * 1024 * 1024)
@@ -186,14 +152,6 @@ struct aworker_cfg_source {
  * read (see above). \returns 0; -errno if it cannot be opened or read; -EINVAL if it is not a regular file; -EFBIG if
  * it is larger than \a max octets; -ESTALE if it changed while it was read. */
 int aworker_cfg_read_stable(void *ctx, const char *path, size_t max, struct aworker_cfg_source **out);
-/*! Tests only: where aworker_cfg_read_stable() calls the test hook. */
-enum aworker_cfg_read_stable_stage {
-	AWORKER_CFG_READ_STABLE_BEFORE_OPEN,	/*!< after the path was found to be a regular file (buf is NULL) */
-	AWORKER_CFG_READ_STABLE_AFTER_READ,	/*!< after the read, before the checks (the hook may alter buf) */
-};
-/*! Tests only: install (or with NULL remove) the test hook. */
-void aworker_cfg_read_stable_set_test_hook(void (*hook)(enum aworker_cfg_read_stable_stage stage, const char *path,
-							char *buf, size_t len));
 
 /*! Check that the worker's cs7 instance is configured in exactly one section, with an asp, as or listen of one protocol, and
  * that no other cs7 instance has one. Fills up to \a max problems into \a out.

@@ -1103,30 +1103,19 @@ static void worker_cleanup(void)
 	}
 }
 
-/* Before anything is parsed: read the snapshot (its descriptor is closed whatever happens) and check the view. Exits with
+/* Before anything is parsed: read the snapshot (its descriptor is closed whatever happens). Exits with
  * AWORKER_EXIT_CONFIG on any refusal. \returns the model of the view. */
 static struct aworker_cfg_model *snapshot_take(int snapshot_fd, int ipc_fd, char **text, size_t *len)
 {
-	struct aworker_cfg_problem p[16];
 	struct aworker_cfg_model *m;
 	char why[256];
-	unsigned int n, i;
 
 	if (aworker_snapshot_read(g_w.ctx, snapshot_fd, ipc_fd, text, len, why, sizeof(why)) < 0) {
 		LOGAW(LOGL_FATAL, "configuration snapshot refused: %s\n", why);
 		exit(AWORKER_EXIT_CONFIG);
 	}
-	n = aworker_cfg_check_worker_view(*text, *len, p, ARRAY_SIZE(p));
-	if (n) {
-		for (i = 0; i < n && i < ARRAY_SIZE(p); i++)
-			LOGAW(LOGL_FATAL, "configuration snapshot refused: line %u: %s\n", p[i].lineno, p[i].msg);
-		if (n > ARRAY_SIZE(p))
-			LOGAW(LOGL_FATAL, "configuration snapshot refused: %u more problem(s)\n",
-			      n - (unsigned int)ARRAY_SIZE(p));
-		exit(AWORKER_EXIT_CONFIG);
-	}
-	if (aworker_cfg_model_build_buf(g_w.ctx, "configuration snapshot", *text, *len, &m) < 0) {
-		LOGAW(LOGL_FATAL, "configuration snapshot refused: cannot read it\n");
+	if (aworker_cfg_model_build_buf(g_w.ctx, "configuration snapshot", *text, *len, &m) < 0 || !m->has_own_cs7) {
+		LOGAW(LOGL_FATAL, "configuration snapshot refused: it does not say 'cs7-instance'\n");
 		exit(AWORKER_EXIT_CONFIG);
 	}
 	return m;
@@ -1179,7 +1168,7 @@ void aworker_run(void *ctx, int fd, int snapshot_fd)
 	LOGAW(LOGL_NOTICE, "A-worker starting: pid %ld, IPC fd %d, configuration snapshot on fd %d\n", (long)getpid(), fd,
 	      snapshot_fd);
 	m = snapshot_take(snapshot_fd, fd, &text, &len);
-	g_w.cs7_id = m->own_cs7;	/* there is one: the view was checked */
+	g_w.cs7_id = m->own_cs7;
 
 	rc = aworker_ipc_link_alloc(&g_w.link, g_w.ctx, fd, &cfg, &w_link_ops, NULL);
 	if (rc < 0) {

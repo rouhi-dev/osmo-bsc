@@ -40,6 +40,4 @@ L10: the executable is replaced while the Supervisor runs
   a restarted worker is still the original image
 L11: the configuration snapshot
   sealed; a restart reads all of it, though the file is gone
-  no memfd: the unlinked fallback file does
-  changed: no worker is started from it any more, FAILED (config)
 PASSED

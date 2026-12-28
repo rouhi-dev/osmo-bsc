@@ -1,6 +1,5 @@
 W: the worker role, its view really parsed
   the worker's view, sealed snapshot:
-    child: view check: 0 problem(s)
     child: parse started; snapshot descriptor closed then
     child: parse result 0; afterwards: cs7 instances 1, instance-1 transport sockets 1
     child: exit: parses 1; snapshot descriptor closed; cs7 instances 1; instance-1 transport sockets 1
@@ -14,44 +13,25 @@ W: the worker role, its view really parsed
     child: exit: parses 0; snapshot descriptor closed; cs7 instances 0; instance-1 transport sockets 0
     Supervisor: no CS7_INFO
     exit code 66
-  another cs7 instance added:
-    child: view check: 1 problem(s)
-    child: exit: parses 0; snapshot descriptor closed; cs7 instances 0; instance-1 transport sockets 0
-    Supervisor: no CS7_INFO
-    exit code 66
-  a 'log file' added:
-    child: view check: 1 problem(s)
-    child: exit: parses 0; snapshot descriptor closed; cs7 instances 0; instance-1 transport sockets 0
-    Supervisor: no CS7_INFO
-    exit code 66
-  an 'exit' added:
-    child: view check: 1 problem(s)
-    child: exit: parses 0; snapshot descriptor closed; cs7 instances 0; instance-1 transport sockets 0
-    Supervisor: no CS7_INFO
-    exit code 66
   a command the parser does not know:
-    child: view check: 0 problem(s)
     child: parse started; snapshot descriptor closed then
     child: parse result -22; afterwards: cs7 instances 1, instance-1 transport sockets 0
     child: exit: parses 1; snapshot descriptor closed; cs7 instances 1; instance-1 transport sockets 0
     Supervisor: no CS7_INFO
     exit code 66
   SUA, which libosmo-sigtran cannot transmit:
-    child: view check: 0 problem(s)
     child: parse started; snapshot descriptor closed then
     child: parse result 0; afterwards: cs7 instances 1, instance-1 transport sockets 0
     child: exit: parses 1; snapshot descriptor closed; cs7 instances 1; instance-1 transport sockets 0
     Supervisor: no CS7_INFO
     exit code 66
   incarnation 5, the Supervisor expects 5:
-    child: view check: 0 problem(s)
     child: parse started; snapshot descriptor closed then
     child: parse result 0; afterwards: cs7 instances 1, instance-1 transport sockets 1
     child: exit: parses 1; snapshot descriptor closed; cs7 instances 1; instance-1 transport sockets 1
     Supervisor: CS7_INFO with 1 cs7 instance(s), the first 1
     exit code 0
   incarnation 5, the Supervisor expects 6:
-    child: view check: 0 problem(s)
     child: parse started; snapshot descriptor closed then
     child: parse result 0; afterwards: cs7 instances 1, instance-1 transport sockets 1
     child: exit: parses 1; snapshot descriptor closed; cs7 instances 1; instance-1 transport sockets 1

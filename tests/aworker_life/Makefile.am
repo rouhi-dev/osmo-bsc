@@ -37,7 +37,6 @@ aworker_life_test_LDFLAGS = \
 	-Wl,--wrap=waitpid \
 	-Wl,--wrap=prctl \
 	-Wl,--wrap=fork \
-	-Wl,--wrap=memfd_create \
 	$(NULL)
 
 aworker_life_test_LDADD = \

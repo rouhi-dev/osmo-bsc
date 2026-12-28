@@ -26,8 +26,7 @@
  *
  * The worker is a child of the Supervisor (aworker_sup.h), which passes it two descriptors:
  *
- * snapshot_fd: its view of osmo-bsc.cfg (aworker_snapshot.h). It is read completely and closed, checked
- * (aworker_cfg_check_worker_view()), and only then parsed: a view that is refused creates no ASP and no socket. Parsing it
+ * snapshot_fd: its view of osmo-bsc.cfg (aworker_snapshot.h). It is read completely and closed, then parsed. Parsing it
  * creates the ASP and opens the SCTP association; the worker then sets up an SCCP instance through the same
  * osmo_sccp_simple_client_on_ss7_id() call the in-process mode uses.
  *

@@ -242,18 +242,6 @@ int __wrap_vty_read_config_filep(FILE *confp, void *priv)
 	return rc;
 }
 
-unsigned int __real_aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
-						  unsigned int max);
-unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
-						  unsigned int max);
-unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, struct aworker_cfg_problem *out,
-						  unsigned int max)
-{
-	unsigned int n = __real_aworker_cfg_check_worker_view(text, len, out, max);
-	child_report("view check: %u problem(s)\n", n);
-	return n;
-}
-
 static void child_atexit(void)
 {
 	child_report("exit: parses %u; snapshot descriptor %s; cs7 instances %u; instance-1 transport sockets %u\n",
@@ -506,16 +494,6 @@ static void part_w(void)
 	       "configuration snapshot refused: ");
 	expect((struct w_case){ .label = "a descriptor that is not open", .text = v, .closed_fd = true }, AWORKER_EXIT_CONFIG,
 	       false, "configuration snapshot refused: ");
-	t = talloc_asprintf(ctx, "%scs7 instance 0\n asp asp-x 2905 0 m3ua\n", v);
-	expect((struct w_case){ .label = "another cs7 instance added", .text = t }, AWORKER_EXIT_CONFIG, false,
-	       "cs7 instance 0 is not the worker's");
-	talloc_free(t);
-	t = talloc_asprintf(ctx, "%slog file %s/w.log\n", v, g_dir);
-	expect((struct w_case){ .label = "a 'log file' added", .text = t }, AWORKER_EXIT_CONFIG, false, "never writes the BSC's log");
-	talloc_free(t);
-	t = talloc_asprintf(ctx, "%s exit\n", v);
-	expect((struct w_case){ .label = "an 'exit' added", .text = t }, AWORKER_EXIT_CONFIG, false, "'exit' / 'end'");
-	talloc_free(t);
 	t = talloc_strdup(ctx, v);
 	at = strstr(t, "  role asp\n");
 	memcpy(at, "  rule", 6);

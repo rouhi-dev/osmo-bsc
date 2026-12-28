@@ -26,7 +26,7 @@
  * the millisecond.
  *
  * Link-time seams: waitpid() can pretend that a process cannot be collected, prctl() can be delayed (to lose the race with
- * the Supervisor's death), fork() is counted and can fail, memfd_create() can fail (the snapshot fallback). */
+ * the Supervisor's death), fork() is counted and can fail. */
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -86,7 +86,7 @@ static const struct log_info test_log_info = { .cat = osmo_bsc_categories, .num_
 
 static pid_t g_stuck_pid;
 static unsigned int g_prctl_delay_ms, g_forks;
-static bool g_fork_fails, g_memfd_fails;
+static bool g_fork_fails;
 
 pid_t __real_waitpid(pid_t pid, int *status, int options);
 pid_t __wrap_waitpid(pid_t pid, int *status, int options);
@@ -116,17 +116,6 @@ pid_t __wrap_fork(void)
 		return -1;
 	}
 	return __real_fork();
-}
-
-int __real_memfd_create(const char *name, unsigned int flags);
-int __wrap_memfd_create(const char *name, unsigned int flags);
-int __wrap_memfd_create(const char *name, unsigned int flags)
-{
-	if (g_memfd_fails) {
-		errno = ENOSYS;
-		return -1;
-	}
-	return __real_memfd_create(name, flags);
 }
 
 /***********************************************************************
@@ -917,24 +906,6 @@ static void case_snapshot(void)
 	printf("  sealed; a restart reads all of it, though the file is gone\n");
 	stop();
 
-	g_memfd_fails = true;
-	start_ready("", "");
-	g_memfd_fails = false;
-	CHECK(W->snap->fallback && strstr(get("seen"), "snapshot ok\n"));
-	printf("  no memfd: the unlinked fallback file does\n");
-	/* what the same user can still do to that file */
-	snprintf(path, sizeof(path), "/proc/self/fd/%d", W->snap->fd);
-	CHECK(fchmod(W->snap->fd, 0600) == 0);
-	fd = open(path, O_RDWR | O_CLOEXEC);
-	CHECK(fd >= 0 && pwrite(fd, "X", 1, 0) == 1);
-	close(fd);
-	CHECK(fchmod(W->snap->fd, 0400) == 0);
-	kill(W->pid, SIGKILL);
-	RUN_UNTIL(W->state == AWORKER_ST_FAILED, 5000);
-	CHECK(W->fail_reason == AWORKER_FAIL_CONFIG && W->starts == 1);
-	printf("  changed: no worker is started from it any more, FAILED (%s)\n", aworker_fail_reason_name(W->fail_reason));
-	CHECK(aworker_sup_reset() == 0 && W->state == AWORKER_ST_FAILED);
-	stop();
 }
 
 int main(int argc, char **argv)

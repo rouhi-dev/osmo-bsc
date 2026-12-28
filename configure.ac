@@ -70,11 +70,6 @@ PKG_CHECK_MODULES(LIBOSMONETIF, libosmo-netif >= 1.7.0)
 PKG_CHECK_MODULES(LIBOSMOSIGTRAN, libosmo-sigtran >= 2.2.0)
 PKG_CHECK_MODULES(LIBOSMOMGCPCLIENT, libosmo-mgcp-client >= 1.15.0)
 
-dnl checks for library functions
-dnl A-worker snapshots (src/a-worker/aworker_snapshot.c): memfd_create() of the C library if it has one; without it, the
-dnl module makes the system call itself.
-AC_CHECK_FUNCS([memfd_create])
-
 dnl checks for header files
 AC_HEADER_STDC
 

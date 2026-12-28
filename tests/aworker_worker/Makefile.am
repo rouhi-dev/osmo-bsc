@@ -31,11 +31,10 @@ aworker_worker_test_SOURCES = \
 	$(NULL)
 
 # What the worker in the child process does is recorded through -Wl,--wrap (see the test): whether it parses its
-# configuration at all, and the view check's result. The wrappers only record.
+# configuration at all.
 aworker_worker_test_LDFLAGS = \
 	$(AM_LDFLAGS) \
 	-Wl,--wrap=vty_read_config_filep \
-	-Wl,--wrap=aworker_cfg_check_worker_view \
 	$(NULL)
 
 # Only the A-worker library (and the Osmocom libraries): the worker role does not depend on osmo-bsc.

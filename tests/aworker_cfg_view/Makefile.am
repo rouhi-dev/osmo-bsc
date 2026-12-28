@@ -31,12 +31,9 @@ aworker_cfg_view_test_SOURCES = \
 	$(NULL)
 
 # Only the A-worker library and the Osmocom libraries: the views do not depend on osmo-bsc.
-# Part D4 replaces fstat() and pread() for the calls the A-worker library (linked statically from libaworker.a) and
-# this test make: see __wrap_fstat() and __wrap_pread() in the test. Unless a D4 case arms them, they only pass the
-# call on. Nothing of this reaches osmo-bsc, which is linked without these options.
+# Part D changes the file right before it is read, through -Wl,--wrap=pread.
 aworker_cfg_view_test_LDFLAGS = \
 	$(AM_LDFLAGS) \
-	-Wl,--wrap=fstat \
 	-Wl,--wrap=pread \
 	$(NULL)
 

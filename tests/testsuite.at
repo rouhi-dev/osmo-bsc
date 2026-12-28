@@ -49,12 +49,6 @@ cat $abs_srcdir/aworker_snapshot/aworker_snapshot_test.ok > expout
 AT_CHECK([$abs_top_builddir/tests/aworker_snapshot/aworker_snapshot_test], [], [expout], [ignore])
 AT_CLEANUP
 
-AT_SETUP([aworker_snapshot_syscall])
-AT_KEYWORDS([aworker_snapshot_syscall])
-cat $abs_srcdir/aworker_snapshot/aworker_snapshot_test.ok > expout
-AT_CHECK([$abs_top_builddir/tests/aworker_snapshot/aworker_snapshot_syscall_test], [], [expout], [ignore])
-AT_CLEANUP
-
 AT_SETUP([aworker_supervisor])
 AT_KEYWORDS([aworker_supervisor])
 cat $abs_srcdir/aworker_supervisor/aworker_supervisor_test.ok > expout

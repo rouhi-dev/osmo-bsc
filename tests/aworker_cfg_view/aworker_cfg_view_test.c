@@ -22,8 +22,7 @@
  *         use TCP on 127.0.0.1 with a port that is free when the test starts, so nothing outside this host and no
  *         lab equipment is ever contacted; the child exits right after parsing, which closes everything.
  * Part C: the entry points osmo-bsc uses (prescan, read, VTY commands, config writer).
- * Part D: the source configuration is read once. D4 links with -Wl,--wrap=fstat,--wrap=pread (see Makefile.am) to
- *         leave a single check of aworker_cfg_read_stable() in charge. */
+ * Part D: the source configuration is read once. */
 
 #include <dirent.h>
 #include <errno.h>
@@ -716,164 +715,28 @@ static void part_c(void)
  * Part D: the source configuration is read once
  ***********************************************************************/
 
-/* Part D4: fstat() and pread(), as called by the A-worker library and by this test (linked with -Wl,--wrap=fstat
- * -Wl,--wrap=pread). Unarmed, they only pass the call on. A D4 case sets g_wrap.mode; the BEFORE_OPEN hook then arms
- * them for that one aworker_cfg_read_stable() call, so that every fstat() and pread() it makes is seen and logged, in
- * order, together with the hooks. */
-int __real_fstat(int fd, struct stat *st);
+/* pread() as the A-worker library calls it (linked with -Wl,--wrap=pread): what happens to the file g_path right before
+ * its first one. */
 ssize_t __real_pread(int fd, void *buf, size_t count, off_t offset);
-int __wrap_fstat(int fd, struct stat *st);
 ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset);
-
-enum wrap_mode {
-	WRAP_OFF,
-	WRAP_SHORT_READ,		/* the file is really truncated right before the first pread() */
-	WRAP_GROW_KEEP_TIMES,		/* at the second fstat(): really append, then report the first fstat()'s times */
-	WRAP_KEEP_TIMES,		/* at the second fstat(): report the first fstat()'s times (control: no change) */
-};
-
-static struct {
-	enum wrap_mode mode;
-	bool armed;
-	const char *path;
-	off_t truncate_to;
-	unsigned int n_fstat, n_pread, n_after_read;
-	struct stat first;		/* what the first fstat() returned */
-	struct stat real_second;	/* what the second fstat() really returned, before the times were replaced */
-	char log[16][128];
-	unsigned int n_log;
-} g_wrap;
-
-static void wrap_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void wrap_log(const char *fmt, ...)
-{
-	va_list ap;
-
-	OSMO_ASSERT(g_wrap.n_log < ARRAY_SIZE(g_wrap.log));
-	va_start(ap, fmt);
-	vsnprintf(g_wrap.log[g_wrap.n_log++], sizeof(g_wrap.log[0]), fmt, ap);
-	va_end(ap);
-}
+static enum { HOOK_NONE, HOOK_TOUCH, HOOK_GROW, HOOK_SHRINK } g_hook;
+static const char *g_path;
 
 ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset)
 {
-	ssize_t rc;
+	struct stat st;
+	int hook = g_hook, wfd;
 
-	if (!g_wrap.armed)
-		return __real_pread(fd, buf, count, offset);
-	if (g_wrap.mode == WRAP_SHORT_READ && g_wrap.n_pread == 0) {
-		/* A real short read: the file itself ends early when it is read. */
-		OSMO_ASSERT(truncate(g_wrap.path, g_wrap.truncate_to) == 0);
-		wrap_log("file truncated to %lld octets", (long long)g_wrap.truncate_to);
+	g_hook = HOOK_NONE;
+	if (hook != HOOK_NONE) {
+		wfd = open(g_path, O_WRONLY | O_APPEND);
+		OSMO_ASSERT(wfd >= 0 && fstat(wfd, &st) == 0);
+		/* (the last: all that writing the same size in place shows) */
+		CHECK((hook == HOOK_GROW ? write(wfd, "!\n", 2) == 2
+		       : hook == HOOK_SHRINK ? ftruncate(wfd, st.st_size - 1) == 0 : futimens(wfd, NULL) == 0));
+		close(wfd);
 	}
-	rc = __real_pread(fd, buf, count, offset);
-	g_wrap.n_pread++;
-	wrap_log("pread(offset %lld, %zu octets) = %zd", (long long)offset, count, rc);
-	return rc;
-}
-
-int __wrap_fstat(int fd, struct stat *st)
-{
-	int rc, afd;
-
-	if (!g_wrap.armed)
-		return __real_fstat(fd, st);
-	g_wrap.n_fstat++;
-	if (g_wrap.n_fstat == 2 && (g_wrap.mode == WRAP_GROW_KEEP_TIMES || g_wrap.mode == WRAP_KEEP_TIMES)) {
-		/* Only valid as the check after the read: the AFTER_READ hook must have been called right before. */
-		OSMO_ASSERT(g_wrap.n_after_read == 1);
-		if (g_wrap.mode == WRAP_GROW_KEEP_TIMES) {
-			afd = open(g_wrap.path, O_WRONLY | O_APPEND | O_CLOEXEC);
-			OSMO_ASSERT(afd >= 0 && write(afd, "!\n", 2) == 2);
-			close(afd);
-		}
-		rc = __real_fstat(fd, st);
-		OSMO_ASSERT(rc == 0);
-		g_wrap.real_second = *st;
-		/* As a file system with coarse timestamps could report it: the times of the first fstat(). */
-		st->st_mtim = g_wrap.first.st_mtim;
-		st->st_ctim = g_wrap.first.st_ctim;
-		wrap_log("fstat #2 = %lld octets%s; mtime and ctime of fstat #1 reported", (long long)st->st_size,
-			 g_wrap.mode == WRAP_GROW_KEEP_TIMES ? " (2 octets really appended first)" : "");
-		return rc;
-	}
-	rc = __real_fstat(fd, st);
-	if (g_wrap.n_fstat == 1 && rc == 0)
-		g_wrap.first = *st;
-	wrap_log("fstat #%u = %lld octets", g_wrap.n_fstat, rc == 0 ? (long long)st->st_size : -1LL);
-	return rc;
-}
-
-/* What the D1 hook does between the read and the checks. */
-static enum { HOOK_NONE, HOOK_TOUCH, HOOK_FLIP_BUFFER, HOOK_RENAME_OVER, HOOK_GROW, HOOK_SHRINK, HOOK_RETARGET,
-	      HOOK_SWAP_TO_FIFO } g_hook;
-
-static void stable_hook(enum aworker_cfg_read_stable_stage stage, const char *path, char *buf, size_t len)
-{
-	char tmp[600], c;
-	int fd;
-
-	if (g_wrap.mode != WRAP_OFF) {
-		/* D4: arm the wrappers for this call, and log the hooks among the calls. */
-		if (stage == AWORKER_CFG_READ_STABLE_BEFORE_OPEN) {
-			g_wrap.armed = true;
-			wrap_log("BEFORE_OPEN hook");
-		} else {
-			g_wrap.n_after_read++;
-			wrap_log("AFTER_READ hook (%zu octets)", len);
-		}
-		return;
-	}
-	if (stage == AWORKER_CFG_READ_STABLE_BEFORE_OPEN) {
-		if (g_hook == HOOK_SWAP_TO_FIFO) {
-			/* The checked regular file is replaced by a FIFO before it is opened. */
-			snprintf(tmp, sizeof(tmp), "%s.fifo", path);
-			OSMO_ASSERT(mkfifo(tmp, 0600) == 0);
-			OSMO_ASSERT(rename(tmp, path) == 0);
-		}
-		return;
-	}
-	switch (g_hook) {
-	case HOOK_SWAP_TO_FIFO:
-		break;
-	case HOOK_RETARGET:
-		/* path is a symlink: point it at another file. The file that was read is not touched at all. */
-		snprintf(tmp, sizeof(tmp), "%s.link", path);
-		OSMO_ASSERT(symlink(path_in_dir("stable-other.cfg"), tmp) == 0);
-		OSMO_ASSERT(rename(tmp, path) == 0);
-		break;
-	case HOOK_NONE:
-		break;
-	case HOOK_TOUCH:
-		/* Change the first octet and put it back: the contents end up identical, only the times change. */
-		fd = open(path, O_WRONLY);
-		OSMO_ASSERT(fd >= 0 && len > 0);
-		c = buf[0] ^ 1;
-		OSMO_ASSERT(pwrite(fd, &c, 1, 0) == 1);
-		OSMO_ASSERT(pwrite(fd, buf, 1, 0) == 1);
-		close(fd);
-		break;
-	case HOOK_FLIP_BUFFER:
-		/* The file is untouched; what was read differs from it (only the second pass can tell). */
-		buf[len / 2] ^= 1;
-		break;
-	case HOOK_RENAME_OVER:
-		/* Another file with the same contents is renamed over the path. */
-		snprintf(tmp, sizeof(tmp), "%s.new", path);
-		fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-		OSMO_ASSERT(fd >= 0 && write(fd, buf, len) == (ssize_t)len);
-		close(fd);
-		OSMO_ASSERT(rename(tmp, path) == 0);
-		break;
-	case HOOK_GROW:
-		fd = open(path, O_WRONLY | O_APPEND);
-		OSMO_ASSERT(fd >= 0 && write(fd, "!\n", 2) == 2);
-		close(fd);
-		break;
-	case HOOK_SHRINK:
-		OSMO_ASSERT(truncate(path, (off_t)(len - 1)) == 0);
-		break;
-	}
+	return __real_pread(fd, buf, count, offset);
 }
 
 static const char *errname(int rc)
@@ -894,6 +757,7 @@ static int read_stable(const char *path, size_t max, int hook, const char *expec
 	int rc;
 
 	g_hook = hook;
+	g_path = path;
 	rc = aworker_cfg_read_stable(ctx, path, max, &src);
 	g_hook = HOOK_NONE;
 	if (rc == 0 && expect)
@@ -946,7 +810,6 @@ static void part_d1(void)
 	int rc;
 
 	printf("  D1: aworker_cfg_read_stable()\n");
-	aworker_cfg_read_stable_set_test_hook(stable_hook);
 	path = put("stable.cfg", stable_text);
 	printf("    unchanged file: %s\n", errname(read_stable(path, AWORKER_CFG_SOURCE_MAX, HOOK_NONE, stable_text)));
 	printf("    size == limit: %s\n", errname(read_stable(path, strlen(stable_text), HOOK_NONE, stable_text)));
@@ -962,16 +825,8 @@ static void part_d1(void)
 	unlink(fifo);
 
 	rc = read_stable(path, AWORKER_CFG_SOURCE_MAX, HOOK_TOUCH, NULL);
-	printf("    written in place during the read, contents restored (times only): %s\n", errname(rc));
+	printf("    written in place during the read: %s\n", errname(rc));
 	CHECK(rc == -ESTALE);
-	path = put("stable.cfg", stable_text);
-	rc = read_stable(path, AWORKER_CFG_SOURCE_MAX, HOOK_FLIP_BUFFER, NULL);
-	printf("    read differs from the file (second pass only): %s\n", errname(rc));
-	CHECK(rc == -ESTALE);
-	rc = read_stable(path, AWORKER_CFG_SOURCE_MAX, HOOK_RENAME_OVER, NULL);
-	printf("    another file renamed over the path (same contents): %s\n", errname(rc));
-	CHECK(rc == -ESTALE);
-	path = put("stable.cfg", stable_text);
 	rc = read_stable(path, AWORKER_CFG_SOURCE_MAX, HOOK_GROW, NULL);
 	printf("    grew during the read: %s\n", errname(rc));
 	CHECK(rc == -ESTALE);
@@ -980,22 +835,6 @@ static void part_d1(void)
 	printf("    shrank during the read: %s\n", errname(rc));
 	CHECK(rc == -ESTALE);
 
-	/* Only the path check sees this: the file read is untouched, the path names another one afterwards. */
-	put("stable.cfg", stable_text);
-	put("stable-other.cfg", stable_text);
-	OSMO_ASSERT(symlink(path_in_dir("stable.cfg"), path_in_dir("stable-link.cfg")) == 0);
-	rc = read_stable(path_in_dir("stable-link.cfg"), AWORKER_CFG_SOURCE_MAX, HOOK_RETARGET, NULL);
-	printf("    symlink pointed at another file during the read (file read untouched): %s\n", errname(rc));
-	CHECK(rc == -ESTALE);
-	unlink(path_in_dir("stable-link.cfg"));
-
-	/* Only the check after open() sees this: the path was a regular file when looked at, a FIFO when opened. */
-	path = put("stable-swap.cfg", stable_text);
-	rc = read_stable(path, AWORKER_CFG_SOURCE_MAX, HOOK_SWAP_TO_FIFO, NULL);
-	printf("    replaced by a FIFO between the check and the open (does not block): %s\n", errname(rc));
-	CHECK(rc == -EINVAL);
-	unlink(path);
-	aworker_cfg_read_stable_set_test_hook(NULL);
 }
 
 static const char *pc0(void)
@@ -1109,8 +948,8 @@ static void prescan_in_child(const char *label, const char *path, int hook)
 	OSMO_ASSERT(pid >= 0);
 	if (pid == 0) {
 		int rc;
-		aworker_cfg_read_stable_set_test_hook(stable_hook);
 		g_hook = hook;
+		g_path = path;
 		rc = aworker_cfg_prescan(path);
 		printf("    %s: prescan %d\n", label, rc);
 		fflush(stdout);
@@ -1158,151 +997,6 @@ static void part_d3(void)
 	OSMO_ASSERT(waitpid(writer, &status, 0) == writer);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	unlink(fifo);
-}
-
-/* One aworker_cfg_read_stable() call with the D4 wrappers armed; prints every fstat(), pread() and hook, in order. */
-static int wrapped_read(enum wrap_mode mode, const char *path, struct aworker_cfg_source **src)
-{
-	unsigned int i;
-	int rc;
-
-	memset(&g_wrap, 0, sizeof(g_wrap));
-	g_wrap.mode = mode;
-	g_wrap.path = path;
-	g_wrap.truncate_to = (off_t)(strlen(stable_text) / 2);
-	*src = NULL;
-	aworker_cfg_read_stable_set_test_hook(stable_hook);
-	rc = aworker_cfg_read_stable(ctx, path, AWORKER_CFG_SOURCE_MAX, src);
-	aworker_cfg_read_stable_set_test_hook(NULL);
-	g_wrap.armed = false;
-	g_wrap.mode = WRAP_OFF;
-	for (i = 0; i < g_wrap.n_log; i++)
-		printf("      %u. %s\n", i + 1, g_wrap.log[i]);
-	printf("      result: %s; buffer returned: %s\n", errname(rc), *src ? "yes" : "no");
-	return rc;
-}
-
-/* The calls logged by wrapped_read() must be exactly these. */
-static void check_log(const char * const *expect, unsigned int n)
-{
-	unsigned int i;
-
-	CHECK(g_wrap.n_log == n);
-	for (i = 0; i < n && i < g_wrap.n_log; i++)
-		CHECK(!strcmp(g_wrap.log[i], expect[i]));
-}
-
-/* SR6: a real short read. The function must give up at once: no growth probe, no second fstat(), and the AFTER_READ
- * hook -- the first thing that could use the buffer -- never gets the incomplete one. pread_full() asks for all len
- * octets at offset 0, gets the half that is left, asks for the rest at offset half and gets end-of-file: two pread()
- * calls, and nothing after them. */
-static void d4_short_read(void)
-{
-	struct aworker_cfg_source *src;
-	size_t len = strlen(stable_text), half = len / 2;
-	char e[5][128];
-	const char *expect[5] = { e[0], e[1], e[2], e[3], e[4] };
-	int rc;
-
-	printf("    short read (SR6): the file is truncated to %zu of its %zu octets right before it is read:\n", half, len);
-	rc = wrapped_read(WRAP_SHORT_READ, put("stable.cfg", stable_text), &src);
-	snprintf(e[0], sizeof(e[0]), "BEFORE_OPEN hook");
-	snprintf(e[1], sizeof(e[1]), "fstat #1 = %zu octets", len);
-	snprintf(e[2], sizeof(e[2]), "file truncated to %zu octets", half);
-	snprintf(e[3], sizeof(e[3]), "pread(offset 0, %zu octets) = %zu", len, half);
-	snprintf(e[4], sizeof(e[4]), "pread(offset %zu, %zu octets) = 0", half, len - half);
-	check_log(expect, 5);
-	CHECK(rc == -ESTALE);
-	CHECK(src == NULL);
-	CHECK(g_wrap.n_after_read == 0);
-	CHECK(g_wrap.n_pread == 2);
-	CHECK(g_wrap.n_fstat == 1);
-	printf("      AFTER_READ hook called %u time(s); pread() %u time(s); fstat() %u time(s)\n",
-	       g_wrap.n_after_read, g_wrap.n_pread, g_wrap.n_fstat);
-	talloc_free(src);
-}
-
-/* SR1: the file grows after the growth probe and before the second fstat(), and that fstat() reports the times of the
- * first one, as a file system with coarse timestamps could. The growth probe already ran (and saw nothing), the times
- * are equal, the path still names the file read, and the octets read are still the file's first ones (the second pass
- * would match): the size comparison is the only check left to refuse. */
-static void d4_grown_keep_times(void)
-{
-	struct aworker_cfg_source *src;
-	size_t len = strlen(stable_text);
-	char e[6][128], buf[64];
-	const char *expect[6] = { e[0], e[1], e[2], e[3], e[4], e[5] };
-	const char *path;
-	struct stat st;
-	ssize_t n;
-	int rc, fd;
-
-	printf("    grown after the growth probe, times unchanged (SR1):\n");
-	path = put("stable.cfg", stable_text);
-	rc = wrapped_read(WRAP_GROW_KEEP_TIMES, path, &src);
-	snprintf(e[0], sizeof(e[0]), "BEFORE_OPEN hook");
-	snprintf(e[1], sizeof(e[1]), "fstat #1 = %zu octets", len);
-	snprintf(e[2], sizeof(e[2]), "pread(offset 0, %zu octets) = %zu", len, len);
-	snprintf(e[3], sizeof(e[3]), "pread(offset %zu, 1 octets) = 0", len);
-	snprintf(e[4], sizeof(e[4]), "AFTER_READ hook (%zu octets)", len);
-	snprintf(e[5], sizeof(e[5]), "fstat #2 = %zu octets (2 octets really appended first); mtime and ctime of fstat #1"
-		 " reported", len + 2);
-	check_log(expect, 6);
-	CHECK(rc == -ESTALE);
-	CHECK(src == NULL);
-	/* What every other check would have seen. */
-	OSMO_ASSERT(stat(path, &st) == 0);
-	fd = open(path, O_RDONLY | O_CLOEXEC);
-	OSMO_ASSERT(fd >= 0);
-	n = read(fd, buf, sizeof(buf));
-	close(fd);
-	printf("      afterwards: the file has %lld octets, its first %zu unchanged: %s; the path names the file read"
-	       " (device and inode): %s; the file read (inode) is the one that grew: %s\n", (long long)st.st_size, len,
-	       n == (ssize_t)(len + 2) && !memcmp(buf, stable_text, len) ? "yes" : "no",
-	       st.st_dev == g_wrap.first.st_dev && st.st_ino == g_wrap.first.st_ino ? "yes" : "no",
-	       g_wrap.real_second.st_ino == g_wrap.first.st_ino && g_wrap.real_second.st_size == (off_t)(len + 2) ?
-	       "yes" : "no");
-	CHECK(st.st_size == (off_t)(len + 2));
-	CHECK(n == (ssize_t)(len + 2) && !memcmp(buf, stable_text, len));
-	CHECK(st.st_dev == g_wrap.first.st_dev && st.st_ino == g_wrap.first.st_ino);
-	CHECK(g_wrap.real_second.st_ino == g_wrap.first.st_ino && g_wrap.real_second.st_size == (off_t)(len + 2));
-	/* Depends on the file system and kernel, so not part of the expected output. */
-	fprintf(stderr, "D4 SR1: the append really changed ctime on this host: %s\n",
-		g_wrap.real_second.st_ctim.tv_sec != g_wrap.first.st_ctim.tv_sec
-		|| g_wrap.real_second.st_ctim.tv_nsec != g_wrap.first.st_ctim.tv_nsec ? "yes" : "no");
-	talloc_free(src);
-}
-
-/* Control for SR1: the same, without the growth. Reporting the first fstat()'s times alone refuses nothing; the second
- * pass runs and matches. */
-static void d4_control_keep_times(void)
-{
-	struct aworker_cfg_source *src;
-	size_t len = strlen(stable_text);
-	char e[7][128];
-	const char *expect[7] = { e[0], e[1], e[2], e[3], e[4], e[5], e[6] };
-	int rc;
-
-	printf("    control: times of the first fstat() reported, file unchanged:\n");
-	rc = wrapped_read(WRAP_KEEP_TIMES, put("stable.cfg", stable_text), &src);
-	snprintf(e[0], sizeof(e[0]), "BEFORE_OPEN hook");
-	snprintf(e[1], sizeof(e[1]), "fstat #1 = %zu octets", len);
-	snprintf(e[2], sizeof(e[2]), "pread(offset 0, %zu octets) = %zu", len, len);
-	snprintf(e[3], sizeof(e[3]), "pread(offset %zu, 1 octets) = 0", len);
-	snprintf(e[4], sizeof(e[4]), "AFTER_READ hook (%zu octets)", len);
-	snprintf(e[5], sizeof(e[5]), "fstat #2 = %zu octets; mtime and ctime of fstat #1 reported", len);
-	snprintf(e[6], sizeof(e[6]), "pread(offset 0, %zu octets) = %zu", len, len);
-	check_log(expect, 7);
-	CHECK(rc == 0 && src && src->len == len && !memcmp(src->buf, stable_text, len));
-	talloc_free(src);
-}
-
-static void part_d4(void)
-{
-	printf("  D4: one check alone in charge (fstat() and pread() wrapped)\n");
-	d4_short_read();
-	d4_grown_keep_times();
-	d4_control_keep_times();
 }
 
 static char *slurp(const char *path, size_t *len)
@@ -1668,55 +1362,6 @@ static void part_e3(void)
 	talloc_free(text);
 }
 
-/* E4: the defence in depth. aworker_cfg_view_log_file_line() on its own, and aworker_cfg_model_view() refusing a
- * worker view with a 'log file' line even when the model claims there is none. */
-static void part_e4(void)
-{
-	static const struct { const char *label, *text; } t[] = {
-		{ "empty", "" },
-		{ "stderr only", "log stderr\n logging level set-all info\n" },
-		{ "commented out", "! log file /x.log\n# log file /x.log\n" },
-		{ "'log file' on line 2", "log stderr\nlog file /x.log\n" },
-		{ "'no log file', indented", "a-worker\n no log file /x.log\n" },
-		{ "'log file' indented below another node", "line vty\n\tlog file /x.log\n" },
-		{ "tab between the keywords", "log\tfile /x.log\n" },
-		{ "'logfile' (another word)", "logfile /x.log\n" },
-		{ "'log files' (another word)", "log files /x.log\n" },
-	};
-	struct aworker_cfg_model *m;
-	unsigned int i;
-	char *v;
-
-	printf("  E4: no 'log file' in a worker view, whatever the model says\n");
-	for (i = 0; i < ARRAY_SIZE(t); i++)
-		printf("    %s: line %u\n", t[i].label, aworker_cfg_view_log_file_line(t[i].text, strlen(t[i].text)));
-
-	m = model(put("e4.cfg", "log file /x.log\n"
-				" logging level set-all info\n"
-				"log stderr\n"
-				"a-worker\n"
-				" cs7-instance 0\n"));
-	v = aworker_cfg_model_view(ctx, m, AWORKER_CFG_VIEW_WORKER, NULL);
-	printf("    worker view from the model: %s\n", v ? (aworker_cfg_view_log_file_line(v, strlen(v)) ?
-								"WITH a 'log file' line" : "made, no 'log file'")
-							   : "none");
-	CHECK(v && !aworker_cfg_view_log_file_line(v, strlen(v)));
-	talloc_free(v);
-	/* A model whose flags are wrong: the view would contain the file target. */
-	for (i = 0; i < m->num_lines; i++)
-		m->line[i].log_file = false;
-	v = aworker_cfg_model_view(ctx, m, AWORKER_CFG_VIEW_WORKER, NULL);
-	printf("    worker view from a model that does not mark the file target: %s\n", v ? "MADE" : "none (refused)");
-	CHECK(!v);
-	talloc_free(v);
-	v = aworker_cfg_model_view(ctx, m, AWORKER_CFG_VIEW_BSC, NULL);
-	printf("    BSC view from that model: %s\n", v && aworker_cfg_view_log_file_line(v, strlen(v)) == 1 ?
-	       "made, with the file target (the BSC keeps it)" : "WRONG");
-	CHECK(v && aworker_cfg_view_log_file_line(v, strlen(v)) == 1);
-	talloc_free(v);
-	talloc_free(m);
-}
-
 /* E5: the model's marks themselves, line by line (not only what the views make of them): log_file decides
  * "file target" for 'log file' and 'no log file'; no_log marks every 'no log <target>'. */
 static void part_e5(void)
@@ -1783,7 +1428,6 @@ static void part_e(void)
 	part_e1();
 	part_e2();
 	part_e3();
-	part_e4();
 	part_e5();
 }
 
@@ -1793,267 +1437,6 @@ static void part_d(void)
 	part_d1();
 	part_d2();
 	part_d3();
-	part_d4();
-}
-
-/***********************************************************************
- * Part F: the worker-view check
- ***********************************************************************/
-
-/* Check text as a worker view and print the outcome. \returns the number of problems. */
-static unsigned int check_view(const char *label, const char *text, size_t len)
-{
-	struct aworker_cfg_problem p[16];
-	unsigned int n = aworker_cfg_check_worker_view(text, len, p, ARRAY_SIZE(p)), i;
-
-	printf("    %s: %s\n", label, n ? "REFUSED" : "accepted");
-	for (i = 0; i < n && i < ARRAY_SIZE(p); i++)
-		printf("      line %u: %s\n", p[i].lineno, p[i].msg);
-	return n;
-}
-
-/* The same, expecting a refusal by the rule whose message contains why, naming line expect_line (0: a problem not
- * tied to a line). Another rule refusing the text does not count. */
-static void expect_refused_len(const char *label, const char *text, size_t len,
-			       unsigned int expect_line, const char *why)
-{
-	struct aworker_cfg_problem p[16];
-	unsigned int n, i;
-	bool named = false;
-
-	n = check_view(label, text, len);
-	CHECK(n > 0);
-	n = aworker_cfg_check_worker_view(text, len, p, ARRAY_SIZE(p));
-	for (i = 0; i < n && i < ARRAY_SIZE(p); i++)
-		named |= p[i].lineno == expect_line && strstr(p[i].msg, why);
-	if (!named)
-		printf("      (expected: line %u, '%s')\n", expect_line, why);
-	CHECK(named);
-}
-
-static void expect_refused(const char *label, const char *text, unsigned int expect_line,
-			   const char *why)
-{
-	expect_refused_len(label, text, strlen(text), expect_line, why);
-}
-
-static void expect_accepted(const char *label, const char *text)
-{
-	CHECK(check_view(label, text, strlen(text)) == 0);
-}
-
-/* F1: every worker view the builder makes from the valid files of this test passes. */
-static void part_f1(void)
-{
-	static const struct { const char *name; const char **text; } cfgs[] = {
-		{ "basic", &cfg_basic },
-		{ "real", &cfg_real },
-		{ "logging-all", &cfg_logging_all },
-		{ "d2", &d2_worker },
-	};
-	unsigned int c;
-
-	printf("  F1: the builder's worker views pass the check\n");
-	for (c = 0; c < ARRAY_SIZE(cfgs); c++) {
-		struct aworker_cfg_model *m = model(put("f1.cfg", *cfgs[c].text));
-		size_t len;
-		char *v = aworker_cfg_model_view(ctx, m, AWORKER_CFG_VIEW_WORKER, &len);
-		OSMO_ASSERT(v);
-		CHECK(check_view(cfgs[c].name, v, len) == 0);
-		talloc_free(v);
-		talloc_free(m);
-	}
-}
-
-/* A valid view (lines 1-8); the cases below add to it or change it. */
-#define F_VIEW \
-	"log stderr\n" \
-	" logging level set-all notice\n" \
-	"a-worker\n" \
-	" cs7-instance 0\n" \
-	"cs7 instance 0\n" \
-	" point-code 0.23.3\n" \
-	" asp asp-x 2905 0 m3ua\n" \
-	"  remote-ip 10.0.0.10\n"
-
-/* F2: one case per rule. */
-static void part_f2(void)
-{
-	char *big;
-	size_t len;
-
-	printf("  F2: one case per rule\n");
-	expect_accepted("valid", F_VIEW);
-	expect_accepted("valid, with comments, blank lines and the other targets' forms",
-			"! the worker\n\n" F_VIEW "no log stderr\nlog stderr\n logging print level 1\n! end of view\n");
-
-	/* Logging (the nesting of log targets). */
-	expect_refused("'log file'", F_VIEW "log file /x.log\n logging level set-all info\n", 9, "never writes the BSC's log files");
-	expect_refused("'no log file'", F_VIEW "no log file /x.log\n", 9, "never writes the BSC's log files");
-	expect_refused("'log file' indented below 'log stderr'",
-		       "log stderr\n log file /x.log\n logging level set-all notice\n"
-		       "a-worker\n cs7-instance 0\n"
-		       "cs7 instance 0\n asp asp-x 2905 0 m3ua\n", 2, "configured at the top level only");
-	expect_refused("'log stderr' indented below the cs7 instance", F_VIEW " log stderr\n", 9, "configured at the top level only");
-	expect_refused("'logging ...' at the top level", F_VIEW "logging level set-all info\n", 9, "is not part of a worker view");
-	expect_refused("'logging ...' below the cs7 instance", F_VIEW " logging level set-all info\n", 9, "outside a 'log <target>' section");
-
-	/* cs7 instances and transports. */
-	expect_refused("another worker's cs7 instance, with a transport",
-		       F_VIEW "cs7 instance 1\n point-code 0.23.4\n asp asp-y 2905 0 m3ua\n  remote-ip 10.0.0.11\n",
-		       9, "is not the worker's");
-	expect_refused("another cs7 instance, configuration only", F_VIEW "cs7 instance 5\n point-code 0.23.9\n",
-		       9, "is not the worker's");
-	expect_refused("a cs7 instance that is not a valid number", F_VIEW "cs7 instance 99\n", 9, "not a valid instance number");
-	expect_refused("another cs7 command", F_VIEW "cs7 something\n", 9, "is not part of a worker view");
-	expect_refused("a view with another cs7 instance only",
-		       "a-worker\n cs7-instance 0\n"
-		       "cs7 instance 1\n point-code 0.23.4\n asp asp-y 2905 0 m3ua\n", 3, "is not the worker's");
-	expect_refused("own cs7 instance missing",
-		       "a-worker\n cs7-instance 0\n", 2, "has no 'cs7 instance 0' section");
-	expect_refused("own cs7 instance twice", F_VIEW "cs7 instance 0\n point-code 0.23.3\n", 9, "appears more than once");
-	expect_refused("own cs7 instance without a transport",
-		       "a-worker\n cs7-instance 0\ncs7 instance 0\n point-code 0.23.3\n",
-		       3, "would own nothing");
-	expect_refused("a transport below another command than its cs7 instance",
-		       "a-worker\n cs7-instance 0\ncs7 instance 0\n asp asp-x 2905 0 m3ua\n"
-		       "line vty\n asp asp-z 2905 0 m3ua\n", 5, "is not part of a worker view");
-
-	/* The worker's declaration. */
-	expect_refused("no 'a-worker' section", "cs7 instance 0\n asp asp-x 2905 0 m3ua\n", 0, "no 'a-worker' section with a");
-	expect_refused("an 'a-worker' section without 'cs7-instance'",
-		       "a-worker\n restart-delay 1\ncs7 instance 0\n asp asp-x 2905 0 m3ua\n", 1,
-		       "no 'a-worker' section with a");
-
-	/* Sections a worker view never has. */
-	expect_refused("'line vty' (a BSC section)", F_VIEW "line vty\n bind 127.0.0.1\n", 9, "is not part of a worker view");
-	expect_refused("'network' (a BSC section)", F_VIEW "network\n network country code 001\n", 9, "is not part of a worker view");
-	expect_refused("'msc 0' (a BSC section)", F_VIEW "msc 0\n cs7-instance-a 0\n", 9, "is not part of a worker view");
-
-	/* Structure. */
-	expect_refused("'exit' below the cs7 instance", F_VIEW " exit\n", 9, "'exit' / 'end'");
-	expect_refused("'exit' in a log target", "log stderr\n exit\n" "a-worker\n"
-		       " cs7-instance 0\ncs7 instance 0\n asp asp-x 2905 0 m3ua\n", 2, "'exit' / 'end'");
-	expect_refused("'end' at the top level", F_VIEW "end\n", 9, "'exit' / 'end'");
-	expect_refused("inconsistent indentation", F_VIEW "\t point-code 0.23.3\n", 9, "inconsistent indentation");
-	{
-		char line[VTY_BUFSIZ + 64];
-		memset(line, 'x', sizeof(line));
-		memcpy(line, "  description ", 14);
-		line[sizeof(line) - 2] = '\n';
-		line[sizeof(line) - 1] = '\0';
-		big = talloc_asprintf(ctx, "%s%s", F_VIEW, line);
-		expect_refused("a line longer than the parser reads at once", big, 9, "longer than");
-		talloc_free(big);
-	}
-
-	/* Size. */
-	expect_refused("empty", "", 0, "is empty");
-	/* F_VIEW padded with comment lines to exactly the limit, then one octet more. */
-	big = talloc_size(ctx, AWORKER_CFG_SNAPSHOT_MAX + 2);
-	OSMO_ASSERT(big);
-	len = strlen(F_VIEW);
-	memcpy(big, F_VIEW, len);
-	while (len < AWORKER_CFG_SNAPSHOT_MAX) {
-		size_t chunk = OSMO_MIN((size_t)100, AWORKER_CFG_SNAPSHOT_MAX - len);
-		memset(big + len, '#', chunk);
-		big[len + chunk - 1] = '\n';
-		len += chunk;
-	}
-	big[len] = '\0';
-	OSMO_ASSERT(len == AWORKER_CFG_SNAPSHOT_MAX);
-	CHECK(check_view("exactly AWORKER_CFG_SNAPSHOT_MAX octets", big, len) == 0);
-	big[len] = '#';
-	big[len + 1] = '\0';
-	expect_refused_len("AWORKER_CFG_SNAPSHOT_MAX + 1 octets", big, len + 1, 0, "more than the 1048576");
-	CHECK(aworker_cfg_check_worker_view(big, len + 1, NULL, 0) == 1);
-	talloc_free(big);
-}
-
-/* F3: the check comes before any parse. In a child, as the worker will do it : check; parse only if
- * the check passes; then print what exists. A refused view leaves no cs7 instance, no ASP and no socket. */
-static void check_then_parse_in_child(const char *label, const char *text)
-{
-	int pp[2];
-	pid_t pid;
-	int status;
-	char out[4096];
-	ssize_t n, got = 0;
-
-	printf("    %s:\n", label);
-	OSMO_ASSERT(pipe(pp) == 0);
-	fflush(stdout);
-	fflush(stderr);
-	pid = fork();
-	OSMO_ASSERT(pid >= 0);
-	if (pid == 0) {
-		struct aworker_cfg_problem p[16];
-		unsigned int np = aworker_cfg_check_worker_view(text, strlen(text), p, ARRAY_SIZE(p));
-		char buf[4096];
-
-		close(pp[0]);
-		if (np) {
-			snprintf(buf, sizeof(buf), "      check: %u problem(s), first on line %u; not parsed\n", np,
-				 p[0].lineno);
-		} else {
-			FILE *f = fmemopen((void *)text, strlen(text), "r");
-			int rc;
-			OSMO_ASSERT(f);
-			rc = vty_read_config_filep(f, NULL);
-			fclose(f);
-			snprintf(buf, sizeof(buf), "      check: ok; parse: %s\n", rc == 0 ? "ok" : "refused");
-		}
-		if (write(pp[1], buf, strlen(buf)) < 0) {}
-		{
-			unsigned int k, inst = 0;
-			for (k = 0; k < AWORKER_CFG_VIEW_MAX_CS7; k++)
-				inst += osmo_ss7_instance_find(k) != NULL;
-			snprintf(buf, sizeof(buf), "      cs7 instances afterwards: %u\n", inst);
-			if (write(pp[1], buf, strlen(buf)) < 0) {}
-		}
-		facts(buf, sizeof(buf));
-		if (write(pp[1], buf, strlen(buf)) < 0) {}
-		_exit(0);
-	}
-	close(pp[1]);
-	while (got < (ssize_t)sizeof(out) - 1 && (n = read(pp[0], out + got, sizeof(out) - 1 - got)) > 0)
-		got += n;
-	out[got] = '\0';
-	close(pp[0]);
-	OSMO_ASSERT(waitpid(pid, &status, 0) == pid);
-	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-	printf("%s", out);
-}
-
-static void part_f3(void)
-{
-	struct aworker_cfg_model *m = model(put("f3.cfg", cfg_real));
-	char *w, *t;
-
-	printf("  F3: refused views are never parsed: no cs7 instance, no ASP, no socket\n");
-	w = aworker_cfg_model_view(ctx, m, AWORKER_CFG_VIEW_WORKER, NULL);
-	OSMO_ASSERT(w);
-	check_then_parse_in_child("the worker's view", w);
-	t = talloc_asprintf(ctx, "%slog file %s\n", w, path_in_dir("f3.log"));
-	check_then_parse_in_child("with a 'log file'", t);
-	CHECK(access(path_in_dir("f3.log"), F_OK) != 0);
-	talloc_free(t);
-	t = talloc_asprintf(ctx, "%s exit\n", w);
-	check_then_parse_in_child("with an 'exit'", t);
-	talloc_free(t);
-	t = talloc_asprintf(ctx, "%scs7 instance 0\n asp asp-x 2905 0 m3ua\n", w);
-	check_then_parse_in_child("with another cs7 instance added", t);
-	talloc_free(t);
-	talloc_free(w);
-	talloc_free(m);
-}
-
-static void part_f(void)
-{
-	printf("Part F: the worker-view check\n");
-	part_f1();
-	part_f2();
-	part_f3();
 }
 
 int main(int argc, char **argv)
@@ -2080,45 +1463,11 @@ int main(int argc, char **argv)
 	} while (g_port2 == g_port);
 	listen_peer();
 
-	if (argc > 1) {
-		/* Single cases, by name, e.g. "aworker_cfg_view_test D4-SR6 D4-SR1". Without arguments: everything. */
-		static const struct { const char *name; void (*fn)(void); } cases[] = {
-			{ "D4-SR6", d4_short_read },
-			{ "D4-SR1", d4_grown_keep_times },
-			{ "D4-control", d4_control_keep_times },
-			{ "E1", part_e1 },
-			{ "E2", part_e2 },
-			{ "E3", part_e3 },
-			{ "E4", part_e4 },
-			{ "E5", part_e5 },
-			{ "F1", part_f1 },
-			{ "F2", part_f2 },
-			{ "F3", part_f3 },
-		};
-		int a;
-		unsigned int c;
-
-		for (a = 1; a < argc; a++) {
-			for (c = 0; c < ARRAY_SIZE(cases); c++) {
-				if (!strcmp(argv[a], cases[c].name))
-					break;
-			}
-			if (c == ARRAY_SIZE(cases)) {
-				printf("unknown case '%s'\n", argv[a]);
-				failures++;
-				continue;
-			}
-			printf("%s:\n", cases[c].name);
-			cases[c].fn();
-		}
-	} else {
-		part_a();
-		part_b();
-		part_c();
-		part_d();
-		part_e();
-		part_f();
-	}
+	part_a();
+	part_b();
+	part_c();
+	part_d();
+	part_e();
 
 	if (!failures) {
 		snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);

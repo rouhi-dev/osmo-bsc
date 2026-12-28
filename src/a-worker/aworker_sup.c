@@ -817,17 +817,6 @@ static int worker_spawn(struct aworker *w)
 	/* Never two generations: the previous process must have been collected. */
 	OSMO_ASSERT(w->pid == 0 && !w->link);
 
-	/* The snapshot must still be exactly what was made at startup (seals, size, contents; for the fallback's file also
-	 * unlinked, mode 0400, ours, read-only). If it is not, no start can fix that. */
-	rc = aworker_snapshot_verify(w->snap);
-	if (rc < 0) {
-		char detail[sizeof(w->fail_detail)];
-		snprintf(detail, sizeof(detail), "its configuration snapshot is no longer the one made at startup (%s); not"
-			 " starting it from that. Restart %s", strerror(-rc), aworker_program_name);
-		worker_fail(w, AWORKER_FAIL_CONFIG, detail);
-		return rc;
-	}
-
 	w->ready_seen = false;	/* a new process has to earn its stability from READY on */
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) < 0) {
 		rc = -errno;
@@ -860,9 +849,9 @@ static int worker_spawn(struct aworker *w)
 		return rc;
 	}
 	osmo_timer_schedule(&w->start_timer, w->cfg.startup_timeout, 0);
-	LOGW(w, LOGL_NOTICE, "started '%s'%s with its configuration snapshot (%s, %zu octets)\n", g_exec_path,
+	LOGW(w, LOGL_NOTICE, "started '%s'%s with its configuration snapshot (%zu octets)\n", g_exec_path,
 	     g_exec_fd >= 0 ? " (from the descriptor opened at startup)" : "",
-	     w->snap->fallback ? "fallback file" : "sealed memfd", w->snap->len);
+	     w->snap->len);
 	return 0;
 }
 

@@ -92,5 +92,3 @@ int aworker_session_start(void *ctx, const char *path, const char *doc, size_t d
 /*! At the stop of bsc-aworker, before aworker_sup_stop(): SESSION_CLOSE(shutdown) to the BSC, the pending answers
  * written (bounded), every connection closed, the socket removed, the lock released. */
 void aworker_session_stop(void);
-/*! How often CLOSING was entered (for the tests: exactly once per session). */
-unsigned int aworker_session_closing_entries(void);

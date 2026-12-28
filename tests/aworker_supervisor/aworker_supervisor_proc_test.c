@@ -261,9 +261,9 @@ static bool same_image(pid_t a, pid_t b)
 	return !stat(pa, &sa) && !stat(pb, &sb) && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 
-/* Counts over pid's descriptors: snapshots (memfd or fallback file), links to path, sockets that are not AF_UNIX. */
+/* Counts over pid's descriptors: snapshots (memfds), links to path, sockets that are not AF_UNIX. */
 struct fdinfo {
-	unsigned int memfd[16], fallback, path_links, inet_sockets, inet_listen;
+	unsigned int memfd[16], path_links, inet_sockets, inet_listen;
 };
 
 static bool inode_in(const char *table, unsigned long inode, bool *listening)
@@ -312,8 +312,6 @@ static struct fdinfo fdinfo(pid_t pid, const char *path)
 			if (idx < 16)
 				r.memfd[idx]++;
 		}
-		if (strstr(t, "/bsc-aworker-snap."))
-			r.fallback++;
 		if (path && !strcmp(t, path))
 			r.path_links++;
 		if (!strncmp(t, "socket:[", 8)) {
@@ -573,11 +571,11 @@ static void part_l(void)
 	CHECK(strstr(cmdline(s.w), "--aworker-snapshot-fd") && !strstr(cmdline(s.w), " -c "));
 	printf("  READY: a child of the Supervisor, its own image\n");
 	fi = fdinfo(s.pid, s.cfg);
-	CHECK(fi.memfd[0] == 1 && fi.fallback == 0 && fi.path_links == 0 && fi.inet_sockets == 0);
+	CHECK(fi.memfd[0] == 1 && fi.path_links == 0 && fi.inet_sockets == 0);
 	printf("  the Supervisor holds the sealed snapshot and not the file; it has no network socket at all (no VTY, CTRL or"
 	       " other server)\n");
 	fi = fdinfo(s.w, s.cfg);
-	CHECK(!fi.memfd[0] && !fi.fallback && !fi.path_links && !fi.inet_listen);
+	CHECK(!fi.memfd[0] && !fi.path_links && !fi.inet_listen);
 	printf("  the running worker holds no snapshot and not the file\n");
 	l = slurp(s.log);
 	CHECK(strstr(l, "aworker-supervisor: aworker (pid ") && strstr(l, "aworker inc 1: A-worker starting: pid ")

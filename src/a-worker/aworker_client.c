@@ -26,9 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/un.h>
-#include <linux/memfd.h>
 
 #include <osmocom/core/logging.h>
 #include <osmocom/core/msgb.h>
@@ -43,16 +41,10 @@
 #include <osmocom/bsc/aworker_ipc.h>
 #include <osmocom/bsc/aworker_ipc_link.h>
 #include <osmocom/bsc/aworker_log.h>
+#include <osmocom/bsc/aworker_snapshot.h>
 #include <osmocom/bsc/aworker_pool.h>
 #include <osmocom/bsc/aworker_pool_internal.h>
 
-#ifndef F_ADD_SEALS
-#define F_ADD_SEALS	1033
-#define F_SEAL_SEAL	0x0001
-#define F_SEAL_SHRINK	0x0002
-#define F_SEAL_GROW	0x0004
-#define F_SEAL_WRITE	0x0008
-#endif
 
 #define FLUSH_MS	500
 
@@ -92,7 +84,6 @@ static struct {
 	uint64_t boot_nonce;
 	unsigned int sessions;		/* sessions accepted so far */
 	char last_refusal[160];
-	void (*fatal_cb)(const char *why);
 } g_c;
 
 #define LOGC(lvl, fmt, args...) LOGPAW(lvl, "session client: " fmt, ## args)
@@ -100,18 +91,9 @@ static struct {
 static void connect_now(void);
 static void op_stop(void);
 
-void aworker_client_set_fatal_cb(void (*cb)(const char *why))
-{
-	g_c.fatal_cb = cb;
-}
-
 static void fatal(const char *why)
 {
 	LOGC(LOGL_FATAL, "%s. exiting.\n", why);
-	if (g_c.fatal_cb) {
-		g_c.fatal_cb(why);
-		return;
-	}
 	fprintf(stderr, "%s: %s. exiting.\n", aworker_program_name, why);
 	exit(1);
 }
@@ -142,36 +124,13 @@ static void session_lost(const char *why)
 	g_c.retry_ms = OSMO_MIN(g_c.retry_ms * 2, AWORKER_CLIENT_RETRY_MAX_MS);
 }
 
-/* The canonical document in a sealed memfd (a fresh one per SESSION_OPEN: the link closes it once sent). */
-static int doc_memfd(void)
-{
-	int fd = syscall(SYS_memfd_create, "aworker-canonical-config", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-	size_t off = 0;
-
-	if (fd < 0)
-		return -errno;
-	while (off < g_c.doc_len) {
-		ssize_t w = write(fd, g_c.doc + off, g_c.doc_len - off);
-		if (w <= 0) {
-			close(fd);
-			return -EIO;
-		}
-		off += w;
-	}
-	if (fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE) < 0) {
-		int rc = -errno;
-		close(fd);
-		return rc;
-	}
-	return fd;
-}
-
 static void c_ready_cb(struct aworker_ipc_link *link, const struct aworker_ipc_hello *peer)
 {
 	struct msgb *msg;
 	int fd, rc;
 
-	fd = doc_memfd();
+	/* A fresh one per SESSION_OPEN: the link closes it once sent. */
+	fd = aworker_sealed_memfd("aworker-canonical-config", g_c.doc, g_c.doc_len);
 	if (fd < 0) {
 		LOGC(LOGL_ERROR, "cannot make the document's memfd: %s\n", strerror(-fd));
 		session_lost("no document");
@@ -527,13 +486,6 @@ int aworker_client_forward_reset(unsigned int idx)
 	g_op.sent = false;
 	LOGC(LOGL_NOTICE, "reset of worker %u forwarded to the Supervisor\n", idx);
 	return 0;
-}
-
-const char *aworker_client_state(unsigned int *session_id)
-{
-	if (session_id)
-		*session_id = g_c.session_id;
-	return get_value_string(cstate_names, g_c.started ? g_c.state : C_STOPPED);
 }
 
 void aworker_client_dump_vty(struct vty *vty)

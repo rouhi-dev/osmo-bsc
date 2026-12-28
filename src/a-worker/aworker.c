@@ -1140,7 +1140,7 @@ static int cs7_collect(void)
 	}
 	if (g_w.snapshot) {
 		/* What the parse created must be exactly what the view declares for this worker: its one cs7
-		 * instance (D-13 checked the text; this checks the result). */
+		 * instance (this checks the result of the parse). */
 		struct aworker_cs7 *c;
 		llist_for_each_entry(c, &g_w.cs7s, entry) {
 			if (count != 1 || (int)c->cs7_id != g_w.own_cs7) {
@@ -1252,15 +1252,13 @@ static void worker_cleanup(void)
 	}
 }
 
-/* Snapshot mode, before anything is parsed: read the snapshot (its descriptor is closed whatever happens), check the
- * view (D-13), and find the cs7 instance it declares for this worker. Exits with AWORKER_EXIT_CONFIG on any refusal. */
+/* Snapshot mode, before anything is parsed: read the snapshot (its descriptor is closed whatever happens) and
+ * find the cs7 instance it declares for this worker. Exits with AWORKER_EXIT_CONFIG on any refusal. */
 static void snapshot_take(int snapshot_fd, int ipc_fd)
 {
-	struct aworker_cfg_problem p[16];
 	struct aworker_cfg_model *m;
 	char why[256], *text;
 	size_t len;
-	unsigned int n, i;
 	int rc;
 
 	rc = aworker_snapshot_read(g_w.ctx, snapshot_fd, ipc_fd, &text, &len, why, sizeof(why));
@@ -1268,20 +1266,10 @@ static void snapshot_take(int snapshot_fd, int ipc_fd)
 		LOGAW(LOGL_FATAL, "configuration snapshot refused: %s\n", why);
 		exit(AWORKER_EXIT_CONFIG);
 	}
-	n = aworker_cfg_check_worker_view(text, len, g_w.idx, p, ARRAY_SIZE(p));
-	if (n) {
-		for (i = 0; i < n && i < ARRAY_SIZE(p); i++)
-			LOGAW(LOGL_FATAL, "configuration snapshot refused: line %u: %s\n", p[i].lineno, p[i].msg);
-		if (n > ARRAY_SIZE(p))
-			LOGAW(LOGL_FATAL, "configuration snapshot refused: %u more problem(s)\n",
-			      n - (unsigned int)ARRAY_SIZE(p));
-		exit(AWORKER_EXIT_CONFIG);
-	}
 	if (aworker_cfg_model_build_buf(g_w.ctx, g_w.cfg_file, text, len, &m) < 0) {
 		LOGAW(LOGL_FATAL, "configuration snapshot refused: cannot read it\n");
 		exit(AWORKER_EXIT_CONFIG);
 	}
-	/* aworker_cfg_check_worker_view() made sure this worker is declared inline, and only inline. */
 	g_w.own_cs7 = (int)m->decl[g_w.idx].cs7_id;
 	talloc_free(m);
 	g_w.snapshot = true;

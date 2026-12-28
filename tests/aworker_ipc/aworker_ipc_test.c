@@ -1138,8 +1138,7 @@ static void test_c11_cs7_info(void)
 	cs7_info_fill(&info, 1);
 	CHECK(aworker_ipc_enc_cs7_info(ctx, &msg, &info) == 0);
 	CHECK(dec(&m, msg, AWORKER_IPC_ROLE_WORKER) == -AWORKER_IPC_ERR_WRONG_DIRECTION);
-	CHECK(aworker_ipc_type_valid_for(AWORKER_IPC_MT_CS7_INFO, AWORKER_IPC_ROLE_MAIN));
-	CHECK(!aworker_ipc_type_valid_for(AWORKER_IPC_MT_CS7_INFO, AWORKER_IPC_ROLE_WORKER));
+	CHECK(dec(&m, msg, AWORKER_IPC_ROLE_MAIN) == 0);
 	printf("  direction: worker->main only\n");
 
 	/* Golden vector, so that a change of the wire format cannot go unnoticed. */
@@ -2116,10 +2115,9 @@ static void test_k1_k4_classes(void)
 		CHECK(c && !(c & (c - 1)));
 	}
 	for (t = 0; t < 256; t++) {
-		bool known = aworker_ipc_type_valid_for(t, AWORKER_IPC_ROLE_MAIN)
-			     || aworker_ipc_type_valid_for(t, AWORKER_IPC_ROLE_WORKER)
-			     || aworker_ipc_type_valid_for(t, AWORKER_IPC_ROLE_SUPERVISOR)
-			     || aworker_ipc_type_valid_for(t, AWORKER_IPC_ROLE_CLIENT);
+		bool known = false;
+		for (i = 0; i < ARRAY_SIZE(types); i++)
+			known |= types[i] == t;
 		n_known += known;
 		CHECK(known == (aworker_ipc_msg_class(t) != 0));
 	}

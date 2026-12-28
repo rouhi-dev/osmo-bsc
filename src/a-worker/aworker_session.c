@@ -1256,8 +1256,3 @@ void aworker_session_stop(void)
 		LOGS(LOGL_NOTICE, "socket %s closed\n", g_s.path);
 	g_s.started = false;
 }
-
-unsigned int aworker_session_closing_entries(void)
-{
-	return g_s.closing_entries;
-}

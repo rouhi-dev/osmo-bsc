@@ -195,7 +195,6 @@ static struct {
 	bool snap_known;	/* snap_dev / snap_ino: the file it referred to (if it was open) */
 	dev_t snap_dev;
 	ino_t snap_ino;
-	bool bypass_d13;	/* aworker_cfg_check_worker_view() finds nothing */
 	unsigned int parses;
 } g_child;
 
@@ -245,18 +244,6 @@ int __wrap_vty_read_config_filep(FILE *confp, void *priv)
 	child_report("parse result %d; afterwards: cs7 instances %u, instance-1 transport sockets %u\n", rc, cs7_instances(),
 		     count_own_transport_sockets());
 	return rc;
-}
-
-unsigned int __real_aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-						  struct aworker_cfg_problem *out, unsigned int max);
-unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-						  struct aworker_cfg_problem *out, unsigned int max);
-unsigned int __wrap_aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-						  struct aworker_cfg_problem *out, unsigned int max)
-{
-	unsigned int n = __real_aworker_cfg_check_worker_view(text, len, worker_idx, out, max);
-	child_report("view check: %u problem(s)%s\n", n, g_child.bypass_d13 ? ", ignored (test bypass)" : "");
-	return g_child.bypass_d13 ? 0 : n;
 }
 
 static void child_atexit(void)
@@ -310,7 +297,6 @@ struct w_case {
 	bool unsealed;		/* a memfd without seals instead of a snapshot */
 	bool closed_fd;		/* a descriptor that is not open */
 	const char *legacy_file;/* legacy mode: this config file */
-	bool bypass_d13;
 	unsigned int incarnation;	/* the worker's (aworker_incarnation; 0: unknown) */
 	unsigned int main_incarnation;	/* what the main process' HELLO asserts (0: nothing) */
 };
@@ -389,7 +375,6 @@ static void run_worker(const struct w_case *c, struct w_result *r)
 				g_child.snap_ino = st.st_ino;
 			}
 		}
-		g_child.bypass_d13 = c->bypass_d13;
 		atexit(child_atexit);
 		aworker_incarnation = c->incarnation;
 		aworker_run(ctx, sp[1], c->idx, c->legacy_file, snap_fd);
@@ -529,7 +514,7 @@ static void part_w(void)
 	c.text = w1;
 	w_case(&c, &r);
 	CHECK(r.exit_code == AWORKER_EXIT_OK);
-	CHECK(reported(&r, "view check: 0 problem(s)\nparse started; snapshot descriptor closed then\n"));
+	CHECK(reported(&r, "parse started; snapshot descriptor closed then\n"));
 	CHECK(reported(&r, "parse result 0; afterwards: cs7 instances 1, instance-1 transport sockets 1"));
 	CHECK(r.cs7_info && r.cs7_count == 1 && r.cs7_id == 1);
 	CHECK(reported(&r, "exit: parses 1; snapshot descriptor closed;"));
@@ -541,7 +526,6 @@ static void part_w(void)
 	c.unsealed = true;
 	w_case(&c, &r);
 	expect_refused(&r, "configuration snapshot refused: snapshot descriptor");
-	CHECK(!reported(&r, "view check"));
 
 	memset(&c, 0, sizeof(c));
 	c.label = "a descriptor that is not open";
@@ -555,11 +539,6 @@ static void part_w(void)
 	c.idx = 0;
 	c.text = w1;
 	w_case(&c, &r);
-	expect_refused(&r, "has no 'cs7 instance 0' section");
-
-	c.label = "the same with the view check bypassed (test only): one cs7 instance, but not the declared one";
-	c.bypass_d13 = true;
-	w_case(&c, &r);
 	CHECK(r.exit_code == AWORKER_EXIT_CONFIG);
 	CHECK(reported(&r, "parse result 0; afterwards: cs7 instances 1,"));
 	CHECK(!r.cs7_info);
@@ -571,52 +550,25 @@ static void part_w(void)
 	c.idx = 0;
 	c.text = t;
 	w_case(&c, &r);
-	expect_refused(&r, "cs7 instance 1 is not worker 0's");
-
-	c.label = "the same with the view check bypassed (test only): the check after the parse refuses it";
-	c.bypass_d13 = true;
-	w_case(&c, &r);
 	CHECK(r.exit_code == AWORKER_EXIT_CONFIG);
-	CHECK(reported(&r, "ignored (test bypass)\nparse started; snapshot descriptor closed then\n"));
+	CHECK(reported(&r, "parse started; snapshot descriptor closed then\n"));
 	CHECK(!r.cs7_info);
 	CHECK(logged(&r, "are not exactly the cs7 instance 0 declared for this worker"));
 	talloc_free(t);
 
-	/* Its own cs7 instance in two sections (each with a transport): with the view check bypassed, the parse creates
+	/* Its own cs7 instance in two sections (each with a transport): the parse creates
 	 * one instance, but the configuration names it twice -- the check after the parse refuses it. */
 	t = talloc_asprintf(ctx, "%scs7 instance 1\n asp asp-b1 %u 0 m3ua tcp\n  remote-ip 127.0.0.1\n"
 			    "  local-ip 127.0.0.1\n  role asp\n  transport-role client\n", w1, g_port);
 	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view with its cs7 instance in a second section, view check bypassed (test only)";
+	c.label = "worker 1's view with its cs7 instance in a second section";
 	c.idx = 1;
 	c.text = t;
-	c.bypass_d13 = true;
 	w_case(&c, &r);
 	CHECK(r.exit_code == AWORKER_EXIT_CONFIG);
 	CHECK(reported(&r, "parse result 0;"));
 	CHECK(!r.cs7_info);
 	CHECK(logged(&r, "are not exactly the cs7 instance 1 declared for this worker"));
-	talloc_free(t);
-
-	snprintf(path, sizeof(path), "%s/worker.file.log", g_dir);
-	t = talloc_asprintf(ctx, "%slog file %s\n", w1, path);
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view with a 'log file'";
-	c.idx = 1;
-	c.text = t;
-	w_case(&c, &r);
-	expect_refused(&r, "a worker never writes the BSC's log files");
-	printf("    the log file exists: %s\n", access(path, F_OK) == 0 ? "YES" : "no");
-	CHECK(access(path, F_OK) != 0);
-	talloc_free(t);
-
-	t = talloc_asprintf(ctx, "%s exit\n", w1);
-	memset(&c, 0, sizeof(c));
-	c.label = "worker 1's view with an 'exit'";
-	c.idx = 1;
-	c.text = t;
-	w_case(&c, &r);
-	expect_refused(&r, "'exit' / 'end' in a worker view");
 	talloc_free(t);
 
 	/* Legacy mode, unchanged: a config file; the 'a-worker-pool' section is refused there. */
@@ -636,7 +588,6 @@ static void part_w(void)
 	c.legacy_file = path;
 	w_case(&c, &r);
 	CHECK(r.exit_code == AWORKER_EXIT_OK && r.cs7_info && r.cs7_count == 1 && r.cs7_id == 1);
-	CHECK(!reported(&r, "view check"));
 	/* (A config file is parsed by vty_read_config_file(), inside libosmovty: no "parse" record.) */
 	CHECK(reported(&r, "exit: parses 0; snapshot descriptor none; cs7 instances 1; instance-1 transport sockets 1"));
 	talloc_free(t);

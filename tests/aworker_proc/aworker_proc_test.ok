@@ -109,13 +109,6 @@ P27: the main process' snapshot descriptors: restart, stop, fork failure, exec f
   fork failure (RLIMIT_NPROC 0): the start fails, no process, no snapshot left
   exec failure: both workers FAILED (config), the two snapshots kept for a reset
   stop: none left, no process left
-P28: no sealed memfd and no usable fallback directory: the start is refused before any fork
-  $RUNTIME_DIRECTORY a symbolic link, /dev/shm not a directory, /tmp missing (all redirected): refused, no fork, no snapshot, nothing left in any directory
-P29: the fallback snapshot: delivered, re-checked before every start, refused once changed
-  each worker got its unlinked, read-only fallback file (WARNING logged); no directory left behind
-  unchanged: a restart is allowed and reads it again
-  changed through /proc/<pid>/fd after fchmod: the restart is refused before fork, worker 1 FAILED (config); worker 0 READY
-  a reset is refused the same way
 P30: a pool configuration that differs from the file read at startup is refused before any fork
   worker 1 on another cs7 instance: refused
   another number of workers: refused

@@ -341,14 +341,6 @@ const char *aworker_ipc_class_name(unsigned int cls)
 	}
 }
 
-bool aworker_ipc_type_valid_for(uint8_t msg_type, enum aworker_ipc_role receiver)
-{
-	int r;
-	if (!type_known(msg_type, &r))
-		return false;
-	return r == 0 || r == (int)receiver;
-}
-
 int aworker_ipc_sccp_max_data(uint8_t tx_msg_type)
 {
 	switch (tx_msg_type) {
@@ -1875,11 +1867,6 @@ struct msgb *aworker_ipc_build_scu_prim(void *ctx, const struct aworker_ipc_msg 
 	if (msg->data.len)
 		memcpy(msgb_put(upmsg, msg->data.len), msg->data.buf, msg->data.len);
 	return upmsg;
-}
-
-uint8_t aworker_ipc_frame_type(const uint8_t *buf)
-{
-	return buf[3];
 }
 
 uint32_t aworker_ipc_frame_seq(const uint8_t *buf)

@@ -46,6 +46,13 @@ A connection stays with its worker. A lost worker takes only its own connections
 A worker that loses its BSC releases every SCCP connection of the session and waits for the confirmations, at most
 `detach-release-timeout-ms`; it unbinds as soon as the last one is there. SS7 and SCTP are not touched.
 
+## Configuration snapshots
+
+A worker gets its part of the configuration in a sealed memfd (Linux 3.17). Three layers of the `PHASE2_*.md` design are
+gone, because the seals, the parser and the check of the reported cs7 instances (CS7_INFO) cover them: the unlinked-file
+fallback (D-4; a session needs a memfd anyway), the worker's own check of the text (D-13), and the second read of the
+configuration file (U-2, SR).
+
 ## Shared with `a-worker-single`
 
 Identical files: `aworker_ipc.[ch]`, `aworker_ipc_link.[ch]`, `aworker_snapshot.[ch]`, and the tests `aworker_ipc`,

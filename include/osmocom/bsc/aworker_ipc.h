@@ -508,7 +508,6 @@ struct aworker_ipc_msg {
 /* Decoding */
 
 int aworker_ipc_dec(struct aworker_ipc_msg *out, const uint8_t *buf, size_t len, enum aworker_ipc_role receiver);
-bool aworker_ipc_type_valid_for(uint8_t msg_type, enum aworker_ipc_role receiver);
 
 struct msgb *aworker_ipc_build_scu_prim(void *ctx, const struct aworker_ipc_msg *msg);
 
@@ -576,8 +575,6 @@ int aworker_ipc_enc_scu_up(void *ctx, struct msgb **out, uint32_t user_ref, cons
 			   const uint8_t *data, unsigned int len);
 int aworker_ipc_enc_tx_failed(void *ctx, struct msgb **out, uint32_t user_ref, const struct aworker_ipc_tx_failed *f);
 
-/* Frame header helpers (used by the link) */
-uint8_t aworker_ipc_frame_type(const uint8_t *buf);
 uint32_t aworker_ipc_frame_seq(const uint8_t *buf);
 void aworker_ipc_frame_set_seq(uint8_t *buf, uint32_t seq);
 

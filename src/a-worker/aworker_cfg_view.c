@@ -364,19 +364,6 @@ int aworker_cfg_model_build_buf(void *ctx, const char *name, const char *buf, si
  * Reading the source configuration once
  ***********************************************************************/
 
-static void (*g_read_stable_hook)(enum aworker_cfg_read_stable_stage stage, const char *path, char *buf, size_t len);
-
-void aworker_cfg_read_stable_set_test_hook(void (*hook)(enum aworker_cfg_read_stable_stage stage, const char *path,
-							char *buf, size_t len))
-{
-	g_read_stable_hook = hook;
-}
-
-static bool same_time(const struct timespec *a, const struct timespec *b)
-{
-	return a->tv_sec == b->tv_sec && a->tv_nsec == b->tv_nsec;
-}
-
 /* Read up to len octets at offset 0 .. len-1 with pread(); \returns the number read (short only at end-of-file). */
 static ssize_t pread_full(int fd, char *buf, size_t len, off_t off)
 {
@@ -398,23 +385,19 @@ static ssize_t pread_full(int fd, char *buf, size_t len, off_t off)
 int aworker_cfg_read_stable(void *ctx, const char *path, size_t max, struct aworker_cfg_source **out)
 {
 	struct aworker_cfg_source *src;
-	struct stat a, b, p;
-	char check[4096];
-	size_t len, off;
+	struct stat a, b;
+	char extra;
+	size_t len;
 	ssize_t n;
 	int fd, rc;
 
 	*out = NULL;
-	/* Never open anything but a regular file: opening a FIFO, even briefly, would let its writer's open()
-	 * succeed and its data be lost when we close it. */
-	if (stat(path, &p) < 0)
+	/* Never open anything but a regular file: without an A-worker osmo-bsc may read its configuration from a FIFO, whose
+	 * data would be lost if it was opened here first, even briefly. (O_NONBLOCK: should it become one meanwhile.) */
+	if (stat(path, &a) < 0)
 		return -errno;
-	if (!S_ISREG(p.st_mode))
+	if (!S_ISREG(a.st_mode))
 		return -EINVAL;
-	if (g_read_stable_hook)
-		g_read_stable_hook(AWORKER_CFG_READ_STABLE_BEFORE_OPEN, path, NULL, 0);
-	/* O_NONBLOCK: if the path is swapped for a FIFO after the stat(), this must not block; it is refused by
-	 * the fstat() below. Regular files ignore the flag. */
 	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
 	if (fd < 0)
 		return -errno;
@@ -444,38 +427,19 @@ int aworker_cfg_read_stable(void *ctx, const char *path, size_t max, struct awor
 		rc = -errno;
 		goto out_free;
 	}
-	if ((size_t)n != len || pread_full(fd, check, 1, (off_t)len) != 0) {
+	if ((size_t)n != len || pread_full(fd, &extra, 1, (off_t)len) != 0) {
 		rc = -ESTALE;
 		goto out_free;
 	}
 	src->buf[len] = '\0';
 	src->len = len;
 
-	if (g_read_stable_hook)
-		g_read_stable_hook(AWORKER_CFG_READ_STABLE_AFTER_READ, path, src->buf, len);
-
-	/* The same file, unchanged: the open file's size and high-resolution modification and change times, and the
-	 * path still naming that file (device and inode). The size checks (here and above) look redundant with the
-	 * change time, which any size change updates, but they also hold where timestamps are coarse. */
-	if (fstat(fd, &b) < 0 || stat(path, &p) < 0) {
+	/* Written to meanwhile? Best effort: what no size and no time shows is caught by the parser, or by the comparison
+	 * of the configurations when osmo-bsc attaches. */
+	if (fstat(fd, &b) < 0 || a.st_size != b.st_size || a.st_mtim.tv_sec != b.st_mtim.tv_sec
+	    || a.st_mtim.tv_nsec != b.st_mtim.tv_nsec) {
 		rc = -ESTALE;
 		goto out_free;
-	}
-	if (a.st_size != b.st_size
-	    || !same_time(&a.st_mtim, &b.st_mtim) || !same_time(&a.st_ctim, &b.st_ctim)
-	    || p.st_dev != a.st_dev || p.st_ino != a.st_ino) {
-		rc = -ESTALE;
-		goto out_free;
-	}
-
-	/* A second pass over the contents, compared octet by octet with what was read. */
-	for (off = 0; off < len; off += (size_t)n) {
-		size_t want = OSMO_MIN(sizeof(check), len - off);
-		n = pread_full(fd, check, want, (off_t)off);
-		if (n != (ssize_t)want || memcmp(check, src->buf + off, want)) {
-			rc = -ESTALE;
-			goto out_free;
-		}
 	}
 
 	close(fd);
@@ -500,7 +464,7 @@ bool aworker_cfg_model_is_inline(const struct aworker_cfg_model *m)
 	return false;
 }
 
-int aworker_cfg_model_owner(const struct aworker_cfg_model *m, uint32_t cs7_id)
+static int aworker_cfg_model_owner(const struct aworker_cfg_model *m, uint32_t cs7_id)
 {
 	unsigned int i;
 
@@ -675,172 +639,7 @@ char *aworker_cfg_model_view(void *ctx, const struct aworker_cfg_model *m, enum 
 		s = talloc_strdup_append_buffer(s, keep_line(m, l, role, own_cs7) ? l->text : "\n");
 		OSMO_ASSERT(s);
 	}
-	/* D-2, defence in depth: whatever the model says, a worker view with a 'log file' command is not handed out. */
-	if (role == AWORKER_CFG_VIEW_WORKER && aworker_cfg_view_log_file_line(s, strlen(s))) {
-		talloc_free(s);
-		return NULL;
-	}
 	if (len)
 		*len = strlen(s);
 	return s;
-}
-
-/* The tokens of one line, split as the parser splits them; NULL for a blank or comment line (or one it refuses). */
-static vector line_tokens(const char *text)
-{
-	char *indent = NULL;
-	vector v = NULL;
-
-	if (cmd_make_strvec2(text, &indent, &v) != CMD_SUCCESS)
-		v = NULL;
-	talloc_free(indent);
-	return v;
-}
-
-unsigned int aworker_cfg_check_worker_view(const char *text, size_t len, unsigned int worker_idx,
-					   struct aworker_cfg_problem *out, unsigned int max)
-{
-	struct aworker_cfg_model *m;
-	const struct aworker_cfg_decl *d = NULL;
-	unsigned int n = 0, i, lf;
-	int own = -1;
-
-	/* Size (D-5). A view of the wrong size is not looked at any further. */
-	if (!len) {
-		problem(out, max, &n, 0, "the worker view is empty");
-		return n;
-	}
-	if (len > AWORKER_CFG_SNAPSHOT_MAX) {
-		problem(out, max, &n, 0, "the worker view has %zu octets, more than the %u a worker accepts", len,
-			AWORKER_CFG_SNAPSHOT_MAX);
-		return n;
-	}
-	/* A model of its own, read with the parser's rules: nothing the view builder decided is taken over. */
-	if (aworker_cfg_model_build_buf(NULL, "worker view", text, len, &m) < 0) {
-		problem(out, max, &n, 0, "cannot read the worker view");
-		return n;
-	}
-
-	/* This worker's declaration: present, inline, and only inline. */
-	if (!m->pool_lineno) {
-		problem(out, max, &n, 0, "the worker view has no 'a-worker-pool' section, so it does not declare"
-			" worker %u", worker_idx);
-	} else if (worker_idx >= AWORKER_CFG_VIEW_MAX_WORKERS || worker_idx >= m->num_workers) {
-		problem(out, max, &n, m->pool_lineno, "the 'a-worker-pool' section does not declare worker %u"
-			" ('workers %u')", worker_idx, m->num_workers);
-	} else {
-		d = &m->decl[worker_idx];
-		if (!d->inl)
-			problem(out, max, &n, d->file ? d->file_lineno : m->pool_lineno,
-				"worker %u is not declared with the inline form 'worker %u cs7-instance <X>'%s", worker_idx,
-				worker_idx, d->file ? "; it is declared with 'config-file'" : "");
-		else if (d->file)
-			problem(out, max, &n, OSMO_MAX(d->file_lineno, d->inl_lineno),
-				"worker %u is declared twice: 'worker %u config-file' (line %u) and 'worker %u"
-				" cs7-instance' (line %u)", worker_idx, worker_idx, d->file_lineno, worker_idx,
-				d->inl_lineno);
-		else
-			own = (int)d->cs7_id;
-	}
-
-	/* Its cs7 instance: exactly one section, with a transport. */
-	if (own >= 0) {
-		const struct aworker_cfg_cs7 *c = &m->cs7[own];
-		if (!c->num_sections)
-			problem(out, max, &n, d->inl_lineno, "worker %u owns cs7 instance %d, but the worker view has no"
-				" 'cs7 instance %d' section", worker_idx, own, own);
-		else if (c->num_sections > 1)
-			problem(out, max, &n, c->dup_lineno, "'cs7 instance %d' appears more than once in the worker"
-				" view (first at line %u)", own, c->lineno);
-		if (c->num_sections && !c->num_transport)
-			problem(out, max, &n, c->lineno, "'cs7 instance %d' has no asp, as or listen node: worker %u"
-				" would own nothing", own, worker_idx);
-	}
-
-	/* Line by line. */
-	for (i = 0; i < m->num_lines; i++) {
-		const struct aworker_cfg_line *l = &m->line[i];
-		vector v;
-
-		if (l->bad_indent) {
-			problem(out, max, &n, i + 1, "inconsistent indentation: leading whitespace must match the lines"
-				" around it and reflect the node levels (the VTY parser refuses this line)");
-			continue;
-		}
-		if (l->overlong)
-			problem(out, max, &n, i + 1, "line longer than %u characters", VTY_BUFSIZ - 2);
-		if (!l->command)
-			continue;
-		if (l->exit_end) {
-			problem(out, max, &n, i + 1, "'exit' / 'end' in a worker view: its node structure must follow"
-				" from the indentation alone");
-			continue;
-		}
-		v = line_tokens(l->text);
-		if (l->depth == 0) {
-			if (l->sec == AWORKER_CFG_SEC_CS7 && (l->cs7_id < 0 || l->cs7_id != own)) {
-				char owns[48];
-				if (own >= 0)
-					snprintf(owns, sizeof(owns), "it owns only cs7 instance %d", own);
-				else
-					snprintf(owns, sizeof(owns), "it owns none here");
-				if (l->cs7_id < 0)
-					problem(out, max, &n, i + 1, "a cs7 instance that is not a valid instance number"
-						" (worker %u: %s)", worker_idx, owns);
-				else
-					problem(out, max, &n, i + 1, "cs7 instance %d is not worker %u's (%s)", l->cs7_id,
-						worker_idx, owns);
-			} else if (l->sec != AWORKER_CFG_SEC_CS7 && l->sec != AWORKER_CFG_SEC_LOG
-				   && l->sec != AWORKER_CFG_SEC_POOL && !l->no_log) {
-				problem(out, max, &n, i + 1, "'%s' is not part of a worker view (only 'log' targets,"
-					" 'no log', 'a-worker-pool' and the worker's own cs7 instance are)",
-					tok(v, 0) ? tok(v, 0) : "");
-			}
-		} else if (tok_is(v, 0, "log") || (tok_is(v, 0, "no") && tok_is(v, 1, "log"))) {
-			problem(out, max, &n, i + 1, "'log' / 'no log' below another command: log targets are"
-				" configured at the top level only");
-		} else if ((tok_is(v, 0, "logging") || (tok_is(v, 0, "no") && tok_is(v, 1, "logging")))
-			   && l->sec != AWORKER_CFG_SEC_LOG) {
-			problem(out, max, &n, i + 1, "'logging ...' outside a 'log <target>' section");
-		}
-		if (v)
-			cmd_free_strvec(v);
-	}
-
-	/* D-2: never a file target, at any depth. */
-	lf = aworker_cfg_view_log_file_line(text, len);
-	if (lf)
-		problem(out, max, &n, lf, "'log file' / 'no log file' in a worker view: a worker never writes the BSC's"
-			" log files (D-2)");
-
-	talloc_free(m);
-	return n;
-}
-
-unsigned int aworker_cfg_view_log_file_line(const char *text, size_t len)
-{
-	char buf[VTY_BUFSIZ];
-	unsigned int lineno = 0, found = 0;
-	FILE *f;
-
-	if (!len)
-		return 0;
-	f = fmemopen((void *)text, len, "r");
-	OSMO_ASSERT(f);
-	/* Line by line as config_from_file() reads them; every command, whatever its depth. */
-	while (!found && fgets(buf, sizeof(buf), f)) {
-		char *indent = NULL;
-		vector v = NULL;
-
-		lineno++;
-		if (cmd_make_strvec2(buf, &indent, &v) == CMD_SUCCESS && v
-		    && ((tok_is(v, 0, "log") && tok_is(v, 1, "file"))
-			|| (tok_is(v, 0, "no") && tok_is(v, 1, "log") && tok_is(v, 2, "file"))))
-			found = lineno;
-		if (v)
-			cmd_free_strvec(v);
-		talloc_free(indent);
-	}
-	fclose(f);
-	return found;
 }

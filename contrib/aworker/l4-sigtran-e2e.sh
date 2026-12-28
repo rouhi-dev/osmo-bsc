@@ -178,7 +178,6 @@ kill -TERM $SUP; reap $SUP 30; SUP=0
 check "Supervisor exit status 0 (was $RS)" test "$RS" == 0
 check "no bsc-aworker process left" bash -c "! pgrep -x bsc-aworker >/dev/null"
 check "session socket removed" test ! -e "$SOCK"
-check "no snapshot directory left" bash -c "! ls -d ${TMPDIR:-/tmp}/bsc-aworker-snap.* ${XDG_RUNTIME_DIR:-/nonexistent}/bsc-aworker-snap.* 2>/dev/null | grep -q ."
 check "the ASP is gone at the STP" wait_for 15 asp_gone
 check "no assertion, abort or sanitizer report in the logs" bash -c "! grep -lE 'Assert|BUG|ERROR: (Address|Leak)Sanitizer|runtime error:' $D/*.log"
 

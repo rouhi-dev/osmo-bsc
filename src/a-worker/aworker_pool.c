@@ -1713,19 +1713,6 @@ static int worker_spawn(struct aworker *w)
 		LOGW(w, LOGL_ERROR, "refusing to start a new process: the previous one is not collected yet\n");
 		return -EBUSY;
 	}
-	/* Inline form: the snapshot must still be exactly what was made at startup (seals, size, contents; for the
-	 * fallback's file also unlinked, mode 0400, ours, read-only). If it is not, no start can fix that. */
-	if (snap) {
-		rc = aworker_snapshot_verify(snap);
-		if (rc < 0) {
-			char detail[sizeof(w->fail_detail)];
-			snprintf(detail, sizeof(detail), "its configuration snapshot is no longer the one made at startup"
-				 " (%s); not starting it from that. Restart %s", strerror(-rc), aworker_program_name);
-			worker_fail(w, AWORKER_FAIL_CONFIG, detail);
-			return rc;
-		}
-	}
-
 	/* A new process has to earn its stability from READY on. */
 	w->ready_seen = false;
 	w->stable_at_loss = false;
@@ -1767,9 +1754,9 @@ static int worker_spawn(struct aworker *w)
 		LOGW(w, LOGL_NOTICE, "started '%s'%s with config file '%s'\n", g_exec_path,
 		     g_exec_fd >= 0 ? " (from the descriptor opened at startup)" : "", cfg_file);
 	else
-		LOGW(w, LOGL_NOTICE, "started '%s'%s with its configuration snapshot (%s, %zu octets)\n", g_exec_path,
+		LOGW(w, LOGL_NOTICE, "started '%s'%s with its configuration snapshot (%zu octets)\n", g_exec_path,
 		     g_exec_fd >= 0 ? " (from the descriptor opened at startup)" : "",
-		     snap->fallback ? "fallback file" : "sealed memfd", snap->len);
+		     snap->len);
 	return 0;
 }
 
@@ -1943,8 +1930,8 @@ static int snapshots_make(struct aworker_pool *pool)
 			     " standard streams: %s\n", i, strerror(-rc));
 			return rc;
 		}
-		LOGPAW(LOGL_INFO, "aworker %u: configuration snapshot made from '%s': %zu octets, %s\n",
-		     i, g_main.path, s->len, s->fallback ? "fallback file (see the WARNING)" : "sealed memfd");
+		LOGPAW(LOGL_INFO, "aworker %u: configuration snapshot made from '%s': %zu octets\n", i,
+		     g_main.path, s->len);
 	}
 	return 0;
 }

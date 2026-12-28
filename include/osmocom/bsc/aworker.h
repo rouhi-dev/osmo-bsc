@@ -35,8 +35,7 @@
  *
  * Snapshot mode (inline form, S2-2 decision D-6): instead of a config file, the worker gets its view of the main
  * configuration file as a snapshot (aworker_snapshot.h) on snapshot_fd. It reads it completely and closes the
- * descriptor (aworker_snapshot_read()), checks the view (aworker_cfg_check_worker_view(), D-13) and only then parses
- * it -- a view refused by either is never parsed, so no ASP and no socket is created. After the parse, the cs7
+ * descriptor (aworker_snapshot_read()), then parses it. After the parse, the cs7
  * instances with transport nodes must be exactly the one the view's 'a-worker-pool' section declares for this
  * worker. That section is allowed only in snapshot mode; a legacy config file with it is refused as before.
  *

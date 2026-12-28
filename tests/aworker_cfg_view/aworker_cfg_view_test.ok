@@ -293,13 +293,9 @@ Part D: the source configuration is read once
     missing file: -ENOENT
     directory: -EINVAL (not a regular file)
     FIFO (does not block): -EINVAL (not a regular file); opened 0 time(s)
-    written in place during the read, contents restored (times only): -ESTALE (changed while read)
-    read differs from the file (second pass only): -ESTALE (changed while read)
-    another file renamed over the path (same contents): -ESTALE (changed while read)
+    written in place during the read: -ESTALE (changed while read)
     grew during the read: -ESTALE (changed while read)
     shrank during the read: -ESTALE (changed while read)
-    symlink pointed at another file during the read (file read untouched): -ESTALE (changed while read)
-    replaced by a FIFO between the check and the open (does not block): -EINVAL (not a regular file)
   D2: one open and one buffer for a pool configuration; no pool: as before
     inline pool:
       prescan 0, read 0; opened 1 time(s); cs7 instance 0 point-code 0.23.3; VTY config file set
@@ -322,33 +318,6 @@ Part D: the source configuration is read once
     inline pool, changed while read: prescan -22
     no pool, changed while read: prescan 0
     inline pool from a FIFO: prescan -22
-  D4: one check alone in charge (fstat() and pread() wrapped)
-    short read (SR6): the file is truncated to 17 of its 34 octets right before it is read:
-      1. BEFORE_OPEN hook
-      2. fstat #1 = 34 octets
-      3. file truncated to 17 octets
-      4. pread(offset 0, 34 octets) = 17
-      5. pread(offset 17, 17 octets) = 0
-      result: -ESTALE (changed while read); buffer returned: no
-      AFTER_READ hook called 0 time(s); pread() 2 time(s); fstat() 1 time(s)
-    grown after the growth probe, times unchanged (SR1):
-      1. BEFORE_OPEN hook
-      2. fstat #1 = 34 octets
-      3. pread(offset 0, 34 octets) = 34
-      4. pread(offset 34, 1 octets) = 0
-      5. AFTER_READ hook (34 octets)
-      6. fstat #2 = 36 octets (2 octets really appended first); mtime and ctime of fstat #1 reported
-      result: -ESTALE (changed while read); buffer returned: no
-      afterwards: the file has 36 octets, its first 34 unchanged: yes; the path names the file read (device and inode): yes; the file read (inode) is the one that grew: yes
-    control: times of the first fstat() reported, file unchanged:
-      1. BEFORE_OPEN hook
-      2. fstat #1 = 34 octets
-      3. pread(offset 0, 34 octets) = 34
-      4. pread(offset 34, 1 octets) = 0
-      5. AFTER_READ hook (34 octets)
-      6. fstat #2 = 34 octets; mtime and ctime of fstat #1 reported
-      7. pread(offset 0, 34 octets) = 34
-      result: ok; buffer returned: yes
   D5: file-form pool, parsed by path (as before) and from the buffer read once
     valid; comments, an empty line, the last line without a newline:
       by path:   prescan 0, read 0; file opened 1 time(s); 'show running-config' 0; cs7 instance 0 point-code 0.23.3
@@ -839,19 +808,6 @@ Part E: worker logging views (D-2)
          logging print file 0
          logging level: info for all categories
       log file on disk: no
-  E4: no 'log file' in a worker view, whatever the model says
-    empty: line 0
-    stderr only: line 0
-    commented out: line 0
-    'log file' on line 2: line 2
-    'no log file', indented: line 2
-    'log file' indented below another node: line 2
-    tab between the keywords: line 1
-    'logfile' (another word): line 0
-    'log files' (another word): line 0
-    worker view from the model: made, no 'log file'
-    worker view from a model that does not mark the file target: none (refused)
-    BSC view from that model: made, with the file target (the BSC keeps it)
   E5: the model's marks (log_file, no_log)
     'no log file /x.log': log_file 1, no_log 1
     'no  log\tfile /x.log': log_file 1, no_log 1
@@ -868,109 +824,4 @@ Part E: worker logging views (D-2)
     '! no log file /x.log': log_file 0, no_log 0
     'log stderr': log_file 0, no_log 0
     'log stderr': log_file 0, no_log 0
-Part F: the worker-view check (D-13)
-  F1: the builder's worker views pass the check
-    inline-basic (worker 0): accepted
-    inline-basic (worker 1): accepted
-    real (worker 0): accepted
-    real (worker 1): accepted
-    logging-all (worker 0): accepted
-    logging-all (worker 1): accepted
-    d2-inline (worker 0): accepted
-  F2: one case per rule
-    valid (worker 0): accepted
-    valid, with comments, blank lines and the other targets' forms (worker 0): accepted
-    'log file' (worker 0): REFUSED
-      line 11: 'log file' / 'no log file' in a worker view: a worker never writes the BSC's log files (D-2)
-    'no log file' (worker 0): REFUSED
-      line 11: 'log file' / 'no log file' in a worker view: a worker never writes the BSC's log files (D-2)
-    'log file' indented below 'log stderr' (worker 0): REFUSED
-      line 2: 'log' / 'no log' below another command: log targets are configured at the top level only
-      line 2: 'log file' / 'no log file' in a worker view: a worker never writes the BSC's log files (D-2)
-    'log stderr' indented below the cs7 instance (worker 0): REFUSED
-      line 11: 'log' / 'no log' below another command: log targets are configured at the top level only
-    'logging ...' at the top level (worker 0): REFUSED
-      line 11: 'logging' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    'logging ...' below the cs7 instance (worker 0): REFUSED
-      line 11: 'logging ...' outside a 'log <target>' section
-    another worker's cs7 instance, with a transport (worker 0): REFUSED
-      line 11: cs7 instance 1 is not worker 0's (it owns only cs7 instance 0)
-    another cs7 instance, configuration only (worker 0): REFUSED
-      line 11: cs7 instance 5 is not worker 0's (it owns only cs7 instance 0)
-    a cs7 instance that is not a valid number (worker 0): REFUSED
-      line 11: a cs7 instance that is not a valid instance number (worker 0: it owns only cs7 instance 0)
-    another cs7 command (worker 0): REFUSED
-      line 11: 'cs7' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    worker 1's view, checked as worker 0 (worker 0): REFUSED
-      line 3: worker 0 owns cs7 instance 0, but the worker view has no 'cs7 instance 0' section
-      line 5: cs7 instance 1 is not worker 0's (it owns only cs7 instance 0)
-    own cs7 instance missing (worker 0): REFUSED
-      line 3: worker 0 owns cs7 instance 0, but the worker view has no 'cs7 instance 0' section
-    own cs7 instance twice (worker 0): REFUSED
-      line 11: 'cs7 instance 0' appears more than once in the worker view (first at line 7)
-    own cs7 instance without a transport (worker 0): REFUSED
-      line 4: 'cs7 instance 0' has no asp, as or listen node: worker 0 would own nothing
-    a transport below another command than its cs7 instance (worker 0): REFUSED
-      line 6: 'line' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    no 'a-worker-pool' section (worker 0): REFUSED
-      line 0: the worker view has no 'a-worker-pool' section, so it does not declare worker 0
-      line 1: cs7 instance 0 is not worker 0's (it owns none here)
-    worker not declared (worker 2, 'workers 2') (worker 2): REFUSED
-      line 3: the 'a-worker-pool' section does not declare worker 2 ('workers 2')
-      line 7: cs7 instance 0 is not worker 2's (it owns none here)
-    worker index beyond the largest pool (worker 16): REFUSED
-      line 3: the 'a-worker-pool' section does not declare worker 16 ('workers 2')
-      line 7: cs7 instance 0 is not worker 16's (it owns none here)
-    worker declared with 'config-file' only (worker 0): REFUSED
-      line 3: worker 0 is not declared with the inline form 'worker 0 cs7-instance <X>'; it is declared with 'config-file'
-      line 4: cs7 instance 0 is not worker 0's (it owns none here)
-    worker declared in both forms (worker 0): REFUSED
-      line 4: worker 0 is declared twice: 'worker 0 config-file' (line 3) and 'worker 0 cs7-instance' (line 4)
-      line 5: cs7 instance 0 is not worker 0's (it owns none here)
-    'line vty' (a BSC section) (worker 0): REFUSED
-      line 11: 'line' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    'network' (a BSC section) (worker 0): REFUSED
-      line 11: 'network' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    'msc 0' (a BSC section) (worker 0): REFUSED
-      line 11: 'msc' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    'exit' below the cs7 instance (worker 0): REFUSED
-      line 11: 'exit' / 'end' in a worker view: its node structure must follow from the indentation alone
-    'exit' in a log target (worker 0): REFUSED
-      line 2: 'exit' / 'end' in a worker view: its node structure must follow from the indentation alone
-    'end' at the top level (worker 0): REFUSED
-      line 11: 'exit' / 'end' in a worker view: its node structure must follow from the indentation alone
-    inconsistent indentation (worker 0): REFUSED
-      line 11: inconsistent indentation: leading whitespace must match the lines around it and reflect the node levels (the VTY parser refuses this line)
-    a line longer than the parser reads at once (worker 0): REFUSED
-      line 11: line longer than 510 characters
-      line 12: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' is not part of a worker view (only 'log' targets, 'no log', 'a-worker-pool' and the worker's own cs7 instance are)
-    empty (worker 0): REFUSED
-      line 0: the worker view is empty
-    exactly AWORKER_CFG_SNAPSHOT_MAX octets (worker 0): accepted
-    AWORKER_CFG_SNAPSHOT_MAX + 1 octets (worker 0): REFUSED
-      line 0: the worker view has 1048577 octets, more than the 1048576 a worker accepts
-  F3: refused views are never parsed: no cs7 instance, no ASP, no socket
-    worker 1's view (worker 1):
-      check: ok; parse: ok
-      cs7 instances afterwards: 1
-    cs7 instance 1: point-code 0.23.4
-      ASP asp-a1 (m3ua)
-    sccp-address msc0b: cs7 instance 1, point-code 0.23.1
-    instance-1 transport sockets: 1
-    worker 1's view, given to worker 0 (worker 0):
-      check: 2 problem(s), first on line 32; not parsed
-      cs7 instances afterwards: 0
-    instance-1 transport sockets: 0
-    worker 1's view with a 'log file' (worker 1):
-      check: 1 problem(s), first on line 34; not parsed
-      cs7 instances afterwards: 0
-    instance-1 transport sockets: 0
-    worker 1's view with an 'exit' (worker 1):
-      check: 1 problem(s), first on line 34; not parsed
-      cs7 instances afterwards: 0
-    instance-1 transport sockets: 0
-    worker 0's view with worker 1's cs7 instance added (worker 0):
-      check: 1 problem(s), first on line 34; not parsed
-      cs7 instances afterwards: 0
-    instance-1 transport sockets: 0
 PASSED

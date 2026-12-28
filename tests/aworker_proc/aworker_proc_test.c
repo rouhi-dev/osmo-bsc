@@ -35,9 +35,7 @@
  * P21-P30 start the pool from an inline main configuration file (S2-2 step 7): the worker gets its configuration
  * snapshot (--aworker-snapshot-fd), which the fake worker takes with the real aworker_snapshot_read() and reports
  * on. Its own test directives (what the config file holds for P1-P20) then come from a side file, inline<N>.fw in
- * the test directory ($AWORKER_PROC_TEST_DIR). More seams, for these tests only: memfd_create() can be made to fail
- * (forcing the snapshot fallback), open() of /dev/shm and /tmp is redirected into the test directory while that
- * fallback is tested (the real ones are never touched), and fexecve() can be made to fail (exec failure). */
+ * the test directory ($AWORKER_PROC_TEST_DIR). One more seam, for these tests only: fexecve() can be made to fail (exec failure). */
 
 #include <dirent.h>
 #include <errno.h>
@@ -2422,55 +2420,7 @@ static void test_p20_startup_timeout_default(char **argv)
  ***********************************************************************/
 
 /* Seams for these tests only (see the top of this file). Off unless a test switches them on. */
-static bool g_memfd_fails;		/*!< memfd_create() fails with ENOSYS: the snapshot takes the fallback */
-static unsigned int g_memfd_calls;
-static char g_redir_shm[PATH_MAX];	/*!< if set: what open("/dev/shm") opens instead */
-static char g_redir_tmp[PATH_MAX];	/*!< if set: what open("/tmp") opens instead */
 static bool g_fexecve_fails;		/*!< fexecve() fails with EACCES (inherited by the forked child) */
-
-int __real_memfd_create(const char *name, unsigned int flags);
-int __wrap_memfd_create(const char *name, unsigned int flags);
-int __wrap_memfd_create(const char *name, unsigned int flags)
-{
-	g_memfd_calls++;
-	if (g_memfd_fails) {
-		errno = ENOSYS;
-		return -1;
-	}
-	return __real_memfd_create(name, flags);
-}
-
-static const char *redirect(const char *path)
-{
-	if (g_redir_shm[0] && !strcmp(path, "/dev/shm"))
-		return g_redir_shm;
-	if (g_redir_tmp[0] && !strcmp(path, "/tmp"))
-		return g_redir_tmp;
-	return path;
-}
-
-int __real_open(const char *path, int flags, ...);
-int __wrap_open(const char *path, int flags, ...);
-int __wrap_open(const char *path, int flags, ...)
-{
-	mode_t mode = 0;
-	va_list ap;
-
-	if (flags & O_CREAT) {	/* (O_TMPFILE is only ever used with openat(), not wrapped) */
-		va_start(ap, flags);
-		mode = (mode_t)va_arg(ap, int);
-		va_end(ap);
-	}
-	return __real_open(redirect(path), flags, mode);
-}
-
-/* With _FORTIFY_SOURCE, an open() whose flags are not a constant is compiled as __open_2(). */
-int __real___open_2(const char *path, int flags);
-int __wrap___open_2(const char *path, int flags);
-int __wrap___open_2(const char *path, int flags)
-{
-	return __real___open_2(redirect(path), flags);
-}
 
 int __real_fexecve(int fd, char *const argv[], char *const envp[]);
 int __wrap_fexecve(int fd, char *const argv[], char *const envp[]);
@@ -2604,7 +2554,7 @@ static int inline_configure(void)
 	return rc;
 }
 
-/* The main process' descriptors of snapshots (sealed memfd or fallback file). */
+/* The main process' descriptors of snapshots (sealed memfds). */
 static unsigned int parent_snapshot_fds(void)
 {
 	int fds[4096], n, i;
@@ -2614,7 +2564,7 @@ static unsigned int parent_snapshot_fds(void)
 	n = list_fds(fds, ARRAY_SIZE(fds));
 	for (i = 0; i < n; i++) {
 		fd_target(fds[i], tgt, sizeof(tgt));
-		if (!strncmp(tgt, "/memfd:bsc-aworker-", 19) || strstr(tgt, "/bsc-aworker-snap."))
+		if (!strncmp(tgt, "/memfd:bsc-aworker-", 19))
 			count++;
 	}
 	return count;
@@ -2703,8 +2653,8 @@ static void forget_reports(unsigned int i)
 }
 
 /* Everything worker i reported says: it got exactly stdio, its IPC socket and its own snapshot (a memfd named after
- * it, or with fallback the fallback's file), read it completely, closed it, and read exactly its view. */
-static bool worker_got_own_snapshot(unsigned int i, bool fallback)
+ * it), read it completely, closed it, and read exactly its view. */
+static bool worker_got_own_snapshot(unsigned int i)
 {
 	char *ipc = sreport(i, "ipc"), *snap = sreport(i, "snap_fd"), *tgt = sreport(i, "snap_target");
 	char expect[256], *e;
@@ -2715,12 +2665,8 @@ static bool worker_got_own_snapshot(unsigned int i, bool fallback)
 	snprintf(expect, sizeof(expect), atoi(ipc) < atoi(snap) ? "0,1,2,%s,%s" : "0,1,2,%2$s,%1$s", ipc, snap);
 	ok &= sreport_is(i, "fds", expect);
 	ok &= sreport_is(i, "other_targets", "");
-	if (fallback) {
-		ok &= strstr(tgt, "/bsc-aworker-snap.") && strstr(tgt, " (deleted)");
-	} else {
-		snprintf(expect, sizeof(expect), "/memfd:bsc-aworker-%u (deleted)", i);
-		ok &= !strcmp(tgt, expect);
-	}
+	snprintf(expect, sizeof(expect), "/memfd:bsc-aworker-%u (deleted)", i);
+	ok &= !strcmp(tgt, expect);
 	if (!ok)
 		printf("  (worker %u snap_target '%s')\n", i, tgt);
 	e = talloc_asprintf(ctx, "ok %zu", strlen(g_view[i]));
@@ -2857,7 +2803,7 @@ static void test_p21_snapshot_delivered(char **argv)
 	CHECK(g_forks == forks + 2);
 	for (i = 0; i < 2; i++) {
 		int sfd = aworker_pool_snapshot_fd(i);
-		CHECK(worker_got_own_snapshot(i, false));
+		CHECK(worker_got_own_snapshot(i));
 		CHECK(sfd > 2 && (fcntl(sfd, F_GETFD) & FD_CLOEXEC));
 	}
 	printf("  each worker's command line is --aworker-fd, --aworker-index and --aworker-snapshot-fd (no"
@@ -2887,7 +2833,7 @@ static void test_p22_isolation(char **argv)
 	aworker_pool_set_exec(argv[0], 1, argv);
 	CHECK(aworker_pool_start(ctx) == 0);
 	CHECK(run_until(all_ready, NULL, 10000));
-	CHECK(worker_got_own_snapshot(0, false) && worker_got_own_snapshot(1, false));
+	CHECK(worker_got_own_snapshot(0) && worker_got_own_snapshot(1));
 	s0 = dir_file("snapshot0");
 	s1 = dir_file("snapshot1");
 	CHECK(s0 && s1 && strcmp(s0, s1) && strstr(s0, "cs7 instance 0") && !strstr(s0, "cs7 instance 1")
@@ -2928,7 +2874,7 @@ static void test_p23_file_changed(char **argv)
 
 	main_cfg_rewrite(7);
 	CHECK(kill_and_restart(1) > 0);
-	CHECK(worker_got_own_snapshot(1, false));
+	CHECK(worker_got_own_snapshot(1));
 	printf("  edited in place: the restarted worker 1 read its view as of the start\n");
 
 	snprintf(path, sizeof(path), "%s.new", g_main_cfg);
@@ -2938,12 +2884,12 @@ static void test_p23_file_changed(char **argv)
 	talloc_free(t);
 	OSMO_ASSERT(rename(path, g_main_cfg) == 0);
 	CHECK(kill_and_restart(1) > 0);
-	CHECK(worker_got_own_snapshot(1, false));
+	CHECK(worker_got_own_snapshot(1));
 	printf("  replaced (rename over it): the same\n");
 
 	OSMO_ASSERT(unlink(g_main_cfg) == 0);
 	CHECK(kill_and_restart(1) > 0);
-	CHECK(worker_got_own_snapshot(1, false));
+	CHECK(worker_got_own_snapshot(1));
 	printf("  deleted: the same\n");
 	CHECK(aworker_pool_snapshot_fd(1) == sfd && parent_snapshot_fds() == 2);
 	printf("  every restart used the one snapshot made at startup (same descriptor, still two)\n");
@@ -2966,9 +2912,9 @@ static void test_p24_offset(char **argv)
 	end = lseek(sfd, 0, SEEK_END);
 	CHECK(end == (off_t)strlen(g_view[0]));
 	CHECK(kill_and_restart(0) > 0);
-	CHECK(worker_got_own_snapshot(0, false));
+	CHECK(worker_got_own_snapshot(0));
 	CHECK(kill_and_restart(0) > 0);
-	CHECK(worker_got_own_snapshot(0, false));
+	CHECK(worker_got_own_snapshot(0));
 	CHECK(lseek(sfd, 0, SEEK_CUR) == end);
 	printf("  with the offset at the end, two restarts each read the complete view; the offset is unchanged\n");
 	inline_stop();
@@ -3001,7 +2947,7 @@ static void test_p25_reset(char **argv)
 	CHECK(aworker_pool_reset_worker(1) == 0);
 	CHECK(run_until(all_ready, NULL, 10000));
 	log = capture_end();
-	CHECK(worker_got_own_snapshot(1, false));
+	CHECK(worker_got_own_snapshot(1));
 	CHECK(strstr(log, "it starts from its configuration snapshot made when osmo-bsc started: a change of") != NULL);
 	CHECK(strstr(log, "osmo-bsc.cfg' since then takes effect only when osmo-bsc is restarted") != NULL);
 	printf("  reset: it read its view as of the start, not the edited file, and the log says so\n");
@@ -3080,126 +3026,6 @@ static void test_p27_fd_cleanup(char **argv)
 	CHECK(parent_snapshot_fds() == 0);
 	CHECK(__real_waitpid(-1, &status, WNOHANG) < 0 && errno == ECHILD);
 	printf("  stop: none left, no process left\n");
-}
-
-/* Directories for the fallback tests, inside the test directory; the real /dev/shm and /tmp are never used. */
-static char g_rt[PATH_MAX];
-
-static void fallback_on(const char *runtime_dir, const char *shm, const char *tmp)
-{
-	g_memfd_fails = true;
-	osmo_strlcpy(g_redir_shm, shm, sizeof(g_redir_shm));
-	osmo_strlcpy(g_redir_tmp, tmp, sizeof(g_redir_tmp));
-	OSMO_ASSERT(setenv("RUNTIME_DIRECTORY", runtime_dir, 1) == 0);
-}
-
-static void fallback_off(void)
-{
-	g_memfd_fails = false;
-	g_redir_shm[0] = '\0';
-	g_redir_tmp[0] = '\0';
-	OSMO_ASSERT(unsetenv("RUNTIME_DIRECTORY") == 0);
-}
-
-static unsigned int dir_entries(const char *path)
-{
-	struct dirent *de;
-	unsigned int n = 0;
-	DIR *d = opendir(path);
-
-	if (!d)
-		return 0;
-	while ((de = readdir(d)))
-		n += strcmp(de->d_name, ".") && strcmp(de->d_name, "..");
-	closedir(d);
-	return n;
-}
-
-/* P28: no sealed memfd and no usable fallback directory: the pool does not start, nothing is forked. */
-static void test_p28_no_fallback(char **argv)
-{
-	char link[PATH_MAX], file[PATH_MAX], missing[PATH_MAX];
-	unsigned int forks, calls;
-	const char *log;
-	FILE *f;
-
-	printf("P28: no sealed memfd and no usable fallback directory: the start is refused before any fork\n");
-	CHECK(inline_configure() == 0);
-	snprintf(g_rt, sizeof(g_rt), "%s/rt", g_dir);
-	OSMO_ASSERT(mkdir(g_rt, 0700) == 0);
-	snprintf(link, sizeof(link), "%s/rt-link", g_dir);
-	OSMO_ASSERT(symlink(g_rt, link) == 0);
-	snprintf(file, sizeof(file), "%s/not-a-dir", g_dir);
-	f = fopen(file, "w");
-	OSMO_ASSERT(f && fclose(f) == 0);
-	snprintf(missing, sizeof(missing), "%s/missing", g_dir);
-	fallback_on(link, file, missing);
-	aworker_pool_set_exec(argv[0], 1, argv);
-	forks = g_forks;
-	calls = g_memfd_calls;
-	capture_begin();
-	CHECK(aworker_pool_start(ctx) < 0);
-	log = capture_end();
-	fallback_off();
-	CHECK(g_memfd_calls > calls);
-	CHECK(g_forks == forks && aworker_pool_num_workers() == 0 && parent_snapshot_fds() == 0);
-	CHECK(strstr(log, "no fallback directory could be used: no snapshot") != NULL);
-	CHECK(strstr(log, "aworker 0: cannot make its configuration snapshot from '") != NULL);
-	CHECK(dir_entries(g_rt) == 0);
-	printf("  $RUNTIME_DIRECTORY a symbolic link, /dev/shm not a directory, /tmp missing (all redirected): refused,"
-	       " no fork, no snapshot, nothing left in any directory\n");
-}
-
-/* P29: the fallback works, and a fallback snapshot changed by a process of the same user is never used. */
-static void test_p29_fallback_tamper(char **argv)
-{
-	char p[64], none[PATH_MAX];
-	unsigned int forks, one = 1;
-	const char *log;
-	int sfd, ro, rw;
-
-	printf("P29: the fallback snapshot: delivered, re-checked before every start, refused once changed\n");
-	CHECK(inline_configure() == 0);
-	snprintf(none, sizeof(none), "%s/missing", g_dir);
-	fallback_on(g_rt, none, none);
-	aworker_pool_set_exec(argv[0], 1, argv);
-	capture_begin();
-	CHECK(aworker_pool_start(ctx) == 0);
-	log = capture_end();
-	CHECK(strstr(log, "WARNING: worker 0: no sealed memfd for the configuration snapshot") != NULL);
-	CHECK(strstr(log, "WARNING: worker 1: no sealed memfd for the configuration snapshot") != NULL);
-	CHECK(run_until(all_ready, NULL, 10000));
-	CHECK(worker_got_own_snapshot(0, true) && worker_got_own_snapshot(1, true));
-	CHECK(dir_entries(g_rt) == 0);
-	printf("  each worker got its unlinked, read-only fallback file (WARNING logged); no directory left behind\n");
-	CHECK(kill_and_restart(1) > 0);
-	CHECK(worker_got_own_snapshot(1, true));
-	printf("  unchanged: a restart is allowed and reads it again\n");
-
-	/* Same user, through /proc: make it writable and change it. */
-	sfd = aworker_pool_snapshot_fd(1);
-	snprintf(p, sizeof(p), "/proc/self/fd/%d", sfd);
-	ro = open(p, O_RDONLY | O_CLOEXEC);
-	OSMO_ASSERT(ro >= 0 && fchmod(ro, 0600) == 0);
-	rw = open(p, O_RDWR | O_CLOEXEC);
-	OSMO_ASSERT(rw >= 0 && pwrite(rw, "!", 1, 0) == 1);
-	close(rw);
-	close(ro);
-	forks = g_forks;
-	CHECK(kill_worker(1));
-	CHECK(run_until(w_failed, &one, 15000));
-	CHECK(g_forks == forks);
-	CHECK(winfo(1).fail_reason == AWORKER_FAIL_CONFIG);
-	CHECK(strstr(winfo(1).fail_detail, "its configuration snapshot is no longer the one made at startup") != NULL);
-	CHECK(winfo(0).state == AWORKER_ST_READY);
-	printf("  changed through /proc/<pid>/fd after fchmod: the restart is refused before fork, worker 1 FAILED"
-	       " (config); worker 0 READY\n");
-	CHECK(aworker_pool_reset_worker(1) == 0);
-	CHECK(g_forks == forks && winfo(1).state == AWORKER_ST_FAILED);
-	printf("  a reset is refused the same way\n");
-	inline_stop();
-	fallback_off();
-	CHECK(parent_snapshot_fds() == 0);
 }
 
 /* P30: the running pool configuration must declare exactly the workers of the file read at startup. */
@@ -3445,8 +3271,6 @@ int main(int argc, char **argv)
 	test_p25_reset(argv);
 	test_p26_ownership(argv);
 	test_p27_fd_cleanup(argv);
-	test_p28_no_fallback(argv);
-	test_p29_fallback_tamper(argv);
 	test_p30_model_vs_cfg(argv);
 	test_p31_hung_worker(argv);
 
